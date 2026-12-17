@@ -1,0 +1,127 @@
+"""End-to-end scientific and API tests for MedQuant."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+from fastapi.testclient import TestClient
+
+from app.dicom_engine import generate_ct_phantom_series, load_dicom_blobs
+from app.main import app
+from app.radiomics_engine import extract_radiomics
+
+client = TestClient(app)
+
+
+def test_dicom_generation_and_hipaa_deidentification(tmp_path: Path) -> None:
+    paths, seeds = generate_ct_phantom_series(tmp_path / "dcm", seed=7)
+    assert len(paths) == 64
+    assert len(seeds) == 2
+
+    blobs = [(p.name, p.read_bytes()) for p in paths]
+    study = load_dicom_blobs(blobs, study_id="test-study", default_seeds=seeds)
+
+    # Verify HIPAA Safe Harbor / PS3.15 de-identification stripped PHI
+    meta_str = str(study.metadata)
+    assert "DOE^JANE" not in meta_str
+    assert "MRN-8842190" not in meta_str
+    assert "19640512" not in meta_str
+    assert "SMITH" not in meta_str
+    assert study.metadata["patient_id"].startswith("SUBJ-")
+    assert len(study.deid_audit) >= 6
+
+    # Verify calibrated HU anatomy
+    vol = study.volume_hu
+    assert vol.shape == (64, 128, 128)
+    assert vol[0, 0, 0] < -950.0  # background air
+    assert -850.0 < vol[32, 62, 42] < -650.0 or vol[32, 62, 42] > -200.0  # lung or nodule region
+
+
+def test_radiomics_analytical_sphere_accuracy() -> None:
+    """Verify IBSI 3D volume, RECIST diameter, and sphericity against an analytical 10mm-radius sphere."""
+    nz, ny, nx = 40, 40, 40
+    spacing = (1.0, 1.0, 1.0)
+    z, y, x = np.ogrid[:nz, :ny, :nx]
+    r = np.sqrt((z - 20.0) ** 2 + (y - 20.0) ** 2 + (x - 20.0) ** 2)
+    mask = r <= 10.0
+    vol = np.where(mask, 50.0, -800.0).astype(np.float32)
+
+    rad = extract_radiomics(vol, mask, spacing)
+    sh = rad["shape_3d"]
+
+    expected_vol = (4.0 / 3.0) * np.pi * (10.0**3)  # 4188.79 mm3
+    assert abs(sh["volume_mm3"] - expected_vol) / expected_vol < 0.05
+    assert 19.0 <= sh["recist_axial_diameter_mm"] <= 21.0
+    assert 0.90 <= sh["sphericity"] <= 1.0
+    assert abs(rad["first_order"]["mean_hu"] - 50.0) < 0.1
+
+
+def test_full_api_workflow_and_fhir_r4_bundle() -> None:
+    # 1. Health
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    assert r.json()["status"] == "ok"
+
+    # 2. Generate phantom study
+    r = client.post("/api/studies/phantom?seed=42")
+    assert r.status_code == 200
+    study = r.json()
+    sid = study["study_id"]
+    seeds = study["default_seeds"]
+    assert study["metadata"]["modality"] == "CT"
+    assert study["metadata"]["slice_count"] == 64
+
+    # 3. Render Axial, Coronal, and Sagittal MPR slices
+    for plane in ("axial", "coronal", "sagittal"):
+        img_resp = client.get(f"/api/studies/{sid}/slice?plane={plane}&index=32&window_width=1500&window_level=-600")
+        assert img_resp.status_code == 200
+        assert img_resp.headers["content-type"] == "image/png"
+        assert img_resp.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+    # 4. Probe HU at nodule 1 center
+    n1 = seeds[0]
+    hu_resp = client.get(f"/api/studies/{sid}/hu?plane=axial&index={n1['z']}&row={n1['y']}&col={n1['x']}")
+    assert hu_resp.status_code == 200
+    assert hu_resp.json()["z"] == n1["z"]
+
+    # 5. Segment Suspicious Spiculated Nodule (Right Lung)
+    seg1 = client.post(
+        f"/api/studies/{sid}/segment",
+        json={"z": n1["z"], "y": n1["y"], "x": n1["x"], "lower_hu": n1["lower_hu"], "upper_hu": n1["upper_hu"]},
+    )
+    assert seg1.status_code == 200
+    d1 = seg1.json()
+    assert d1["radiomics"]["shape_3d"]["recist_axial_diameter_mm"] > 15.0
+    assert d1["radiomics"]["risk_assessment"]["category"] in ("High Suspicion", "Indeterminate")
+    assert d1["radiomics"]["glcm_3d"]["contrast"] > 0.0
+
+    # 6. Verify HL7 FHIR R4 Bundle endpoint
+    fhir_resp = client.get(f"/api/studies/{sid}/fhir")
+    assert fhir_resp.status_code == 200
+    assert "application/fhir+json" in fhir_resp.headers["content-type"]
+    bundle = fhir_resp.json()
+    assert bundle["resourceType"] == "Bundle"
+    res_types = {e["resource"]["resourceType"] for e in bundle["entry"]}
+    assert {"ImagingStudy", "DiagnosticReport", "Observation"} == res_types
+
+    # 7. Segment Benign Calcified Granuloma (Left Lung) & verify lower risk + higher HU
+    n2 = seeds[1]
+    seg2 = client.post(
+        f"/api/studies/{sid}/segment",
+        json={"z": n2["z"], "y": n2["y"], "x": n2["x"], "lower_hu": n2["lower_hu"], "upper_hu": n2["upper_hu"]},
+    )
+    assert seg2.status_code == 200
+    d2 = seg2.json()
+    assert d2["radiomics"]["first_order"]["mean_hu"] > 140.0
+    assert d2["radiomics"]["risk_assessment"]["category"] == "Low Risk / Benign-like"
+    assert d2["radiomics"]["risk_assessment"]["score_0_to_100"] < d1["radiomics"]["risk_assessment"]["score_0_to_100"]
+
+
+def test_dicom_upload_endpoint(tmp_path: Path) -> None:
+    paths, _ = generate_ct_phantom_series(tmp_path / "up", seed=11)
+    # Upload first 4 slices
+    files = [("files", (p.name, p.read_bytes(), "application/dicom")) for p in paths[:4]]
+    resp = client.post("/api/studies/upload", files=files)
+    assert resp.status_code == 200
+    assert resp.json()["metadata"]["slice_count"] == 4

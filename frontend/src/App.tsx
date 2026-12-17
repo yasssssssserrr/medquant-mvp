@@ -1,0 +1,889 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Activity,
+  Crosshair,
+  Download,
+  FileCode2,
+  Layers,
+  Ruler,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  Upload,
+} from "lucide-react";
+import {
+  clearMask,
+  createPhantomStudy,
+  probeHu,
+  segmentLesion,
+  sliceImageUrl,
+  uploadDicomFiles,
+} from "./api";
+import type { AnalysisResult, DefaultSeed, HistogramBin, HuProbe, Plane, StudyResponse } from "./types";
+
+const PRESETS: Record<string, { label: string; w: number; l: number }> = {
+  lung: { label: "Lung", w: 1500, l: -600 },
+  soft_tissue: { label: "Soft Tissue", w: 400, l: 40 },
+  bone: { label: "Bone", w: 1800, l: 400 },
+  mediastinum: { label: "Mediastinum", w: 350, l: 50 },
+};
+
+interface RulerState {
+  plane: Plane;
+  p1: { r: number; c: number; xPct: number; yPct: number } | null;
+  p2: { r: number; c: number; xPct: number; yPct: number } | null;
+  distMm: number | null;
+}
+
+function HistogramChart({ bins }: { bins: HistogramBin[] }) {
+  if (!bins.length) return null;
+  const maxCount = Math.max(...bins.map((b) => b.count), 1);
+  const minHu = bins[0].bin_start;
+  const maxHu = bins[bins.length - 1].bin_end;
+
+  return (
+    <div>
+      <svg viewBox="0 0 320 96" style={{ width: "100%", height: 96, display: "block" }}>
+        {bins.map((b, i) => {
+          const barW = 320 / bins.length;
+          const h = (b.count / maxCount) * 76;
+          return (
+            <g key={i}>
+              <rect
+                x={i * barW + 1}
+                y={82 - h}
+                width={Math.max(barW - 2, 2)}
+                height={h}
+                rx={1.5}
+                fill="#22d3ee"
+                fillOpacity={0.78}
+              >
+                <title>{`${b.bin_start} to ${b.bin_end} HU: ${b.count} voxels`}</title>
+              </rect>
+            </g>
+          );
+        })}
+        <line x1={0} y1={82} x2={320} y2={82} stroke="#1e2d44" strokeWidth={1} />
+        <text x={2} y={94} fill="#8ea1b8" fontSize={9} fontFamily="monospace">
+          {minHu} HU
+        </text>
+        <text x={318} y={94} textAnchor="end" fill="#8ea1b8" fontSize={9} fontFamily="monospace">
+          {maxHu} HU
+        </text>
+      </svg>
+    </div>
+  );
+}
+
+export function App() {
+  const [study, setStudy] = useState<StudyResponse | null>(null);
+  const [analysis, setAnalysis] = useState<AnalysisResult | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [segmenting, setSegmenting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [slices, setSlices] = useState<{ axial: number; coronal: number; sagittal: number }>({
+    axial: 32,
+    coronal: 64,
+    sagittal: 64,
+  });
+  const [winWidth, setWinWidth] = useState(1500);
+  const [winLevel, setWinLevel] = useState(-600);
+  const [showMask, setShowMask] = useState(true);
+  const [overlayAlpha, setOverlayAlpha] = useState(0.4);
+  const [maskVersion, setMaskVersion] = useState(0);
+
+  const [tool, setTool] = useState<"seed" | "ruler">("seed");
+  const [lowerHu, setLowerHu] = useState<string>("");
+  const [upperHu, setUpperHu] = useState<string>("");
+  const [probe, setProbe] = useState<HuProbe | null>(null);
+  const [ruler, setRuler] = useState<RulerState>({ plane: "axial", p1: null, p2: null, distMm: null });
+  const [rightTab, setRightTab] = useState<"radiomics" | "fhir" | "audit">("radiomics");
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const probeTimerRef = useRef<number | null>(null);
+
+  const initStudyState = useCallback((data: StudyResponse) => {
+    setStudy(data);
+    setAnalysis(data.latest_analysis ?? null);
+    setError(null);
+    setProbe(null);
+    setRuler({ plane: "axial", p1: null, p2: null, distMm: null });
+    const [nz, ny, nx] = data.metadata.shape;
+    setSlices({
+      axial: Math.floor(nz / 2),
+      coronal: Math.floor(ny / 2),
+      sagittal: Math.floor(nx / 2),
+    });
+    setMaskVersion((v) => v + 1);
+  }, []);
+
+  const handleLoadPhantom = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const data = await createPhantomStudy(42);
+      initStudyState(data);
+      // Automatically run 3D segmentation on the primary lung nodule for immediate PhD-grade demo readiness
+      if (data.default_seeds.length > 0) {
+        const s0 = data.default_seeds[0];
+        setSlices({ axial: s0.z, coronal: s0.y, sagittal: s0.x });
+        const seg = await segmentLesion(data.study_id, {
+          z: s0.z,
+          y: s0.y,
+          x: s0.x,
+          lower_hu: s0.lower_hu,
+          upper_hu: s0.upper_hu,
+        });
+        setAnalysis(seg);
+        setMaskVersion((v) => v + 1);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to load phantom study");
+    } finally {
+      setLoading(false);
+    }
+  }, [initStudyState]);
+
+  useEffect(() => {
+    void handleLoadPhantom();
+  }, [handleLoadPhantom]);
+
+  const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!e.target.files?.length) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const data = await uploadDicomFiles(e.target.files);
+      initStudyState(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "DICOM upload failed");
+    } finally {
+      setLoading(false);
+      e.target.value = "";
+    }
+  };
+
+  const runSeed = async (z: number, y: number, x: number, lo?: number | null, hi?: number | null) => {
+    if (!study) return;
+    setSegmenting(true);
+    setError(null);
+    try {
+      const res = await segmentLesion(study.study_id, {
+        z,
+        y,
+        x,
+        lower_hu: lo ?? (lowerHu.trim() ? Number(lowerHu) : null),
+        upper_hu: hi ?? (upperHu.trim() ? Number(upperHu) : null),
+      });
+      setAnalysis(res);
+      setShowMask(true);
+      setMaskVersion((v) => v + 1);
+      setSlices({ axial: z, coronal: y, sagittal: x });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Segmentation failed");
+    } finally {
+      setSegmenting(false);
+    }
+  };
+
+  const handlePresetSeed = (s: DefaultSeed) => {
+    setLowerHu(String(s.lower_hu));
+    setUpperHu(String(s.upper_hu));
+    void runSeed(s.z, s.y, s.x, s.lower_hu, s.upper_hu);
+  };
+
+  const handleClearMask = async () => {
+    if (!study) return;
+    try {
+      await clearMask(study.study_id);
+      setAnalysis(null);
+      setMaskVersion((v) => v + 1);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not clear mask");
+    }
+  };
+
+  const downloadFhir = () => {
+    if (!analysis) return;
+    const blob = new Blob([JSON.stringify(analysis.fhir_bundle, null, 2)], {
+      type: "application/fhir+json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `medquant-fhir-r4-${analysis.study_id}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const mapPointerToVoxel = (
+    e: React.MouseEvent<HTMLImageElement>,
+    plane: Plane,
+  ): { row: number; col: number; z: number; y: number; x: number; xPct: number; yPct: number } | null => {
+    if (!study) return null;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const xPct = Math.min(Math.max((e.clientX - rect.left) / rect.width, 0), 0.9999);
+    const yPct = Math.min(Math.max((e.clientY - rect.top) / rect.height, 0), 0.9999);
+    const [nz, ny, nx] = study.metadata.shape;
+
+    if (plane === "axial") {
+      const row = Math.floor(yPct * ny);
+      const col = Math.floor(xPct * nx);
+      return { row, col, z: slices.axial, y: row, x: col, xPct, yPct };
+    }
+    if (plane === "coronal") {
+      const row = Math.floor(yPct * nz);
+      const col = Math.floor(xPct * nx);
+      return { row, col, z: nz - 1 - row, y: slices.coronal, x: col, xPct, yPct };
+    }
+    const row = Math.floor(yPct * nz);
+    const col = Math.floor(xPct * ny);
+    return { row, col, z: nz - 1 - row, y: col, x: slices.sagittal, xPct, yPct };
+  };
+
+  const handleViewportClick = (e: React.MouseEvent<HTMLImageElement>, plane: Plane) => {
+    if (!study) return;
+    const pt = mapPointerToVoxel(e, plane);
+    if (!pt) return;
+
+    if (tool === "seed") {
+      void runSeed(pt.z, pt.y, pt.x);
+      return;
+    }
+
+    // Physical calibrated 2-point ruler tool (mm)
+    const [dz, dy, dx] = study.metadata.spacing_mm;
+    const rowSpacing = plane === "axial" ? dy : dz;
+    const colSpacing = plane === "sagittal" ? dy : dx;
+
+    if (!ruler.p1 || ruler.p2 || ruler.plane !== plane) {
+      setRuler({
+        plane,
+        p1: { r: pt.row, c: pt.col, xPct: pt.xPct, yPct: pt.yPct },
+        p2: null,
+        distMm: null,
+      });
+    } else {
+      const dr = (pt.row - ruler.p1.r) * rowSpacing;
+      const dc = (pt.col - ruler.p1.c) * colSpacing;
+      const distMm = Math.round(Math.hypot(dr, dc) * 100) / 100;
+      setRuler({
+        plane,
+        p1: ruler.p1,
+        p2: { r: pt.row, c: pt.col, xPct: pt.xPct, yPct: pt.yPct },
+        distMm,
+      });
+    }
+  };
+
+  const handleViewportMove = (e: React.MouseEvent<HTMLImageElement>, plane: Plane) => {
+    if (!study) return;
+    const pt = mapPointerToVoxel(e, plane);
+    if (!pt) return;
+    if (probeTimerRef.current) window.clearTimeout(probeTimerRef.current);
+    const idx = slices[plane];
+    probeTimerRef.current = window.setTimeout(() => {
+      void probeHu(study.study_id, plane, idx, pt.row, pt.col)
+        .then(setProbe)
+        .catch(() => {});
+    }, 35);
+  };
+
+  const handleWheel = (e: React.WheelEvent, plane: Plane) => {
+    if (!study) return;
+    e.preventDefault();
+    const [nz, ny, nx] = study.metadata.shape;
+    const maxIdx = plane === "axial" ? nz - 1 : plane === "coronal" ? ny - 1 : nx - 1;
+    const delta = e.deltaY > 0 ? 1 : -1;
+    setSlices((prev) => ({
+      ...prev,
+      [plane]: Math.min(Math.max(prev[plane] + delta, 0), maxIdx),
+    }));
+  };
+
+  const renderViewport = (plane: Plane, title: string, primary = false) => {
+    if (!study) return null;
+    const [nz, ny, nx] = study.metadata.shape;
+    const [dz, dy, dx] = study.metadata.spacing_mm;
+    const maxIdx = plane === "axial" ? nz - 1 : plane === "coronal" ? ny - 1 : nx - 1;
+    const idx = slices[plane];
+
+    // Physical aspect ratio (width / height) so coronal & sagittal aren't squashed
+    const physW = plane === "sagittal" ? ny * dy : nx * dx;
+    const physH = plane === "axial" ? ny * dy : nz * dz;
+    const aspectRatio = `${physW} / ${physH}`;
+
+    // Crosshair fractions
+    const cxPct = plane === "sagittal" ? (slices.coronal / ny) * 100 : (slices.sagittal / nx) * 100;
+    const cyPct = plane === "axial" ? (slices.coronal / ny) * 100 : ((nz - 1 - slices.axial) / nz) * 100;
+
+    const url = sliceImageUrl(
+      study.study_id,
+      plane,
+      idx,
+      winWidth,
+      winLevel,
+      showMask,
+      overlayAlpha,
+      maskVersion,
+    );
+
+    return (
+      <div className={`viewport-card ${primary ? "primary" : ""}`} onWheel={(e) => handleWheel(e, plane)}>
+        <div className="viewport-header">
+          <span style={{ color: "#22d3ee", fontWeight: 700 }}>{title}</span>
+          <span>
+            Slice {idx + 1} / {maxIdx + 1}
+          </span>
+        </div>
+        <div className="viewport-canvas-wrap">
+          <div className="viewport-img-box" style={{ aspectRatio, height: primary ? "92%" : "88%" }}>
+            <img
+              src={url}
+              alt={`${plane} slice ${idx}`}
+              className="viewport-img"
+              draggable={false}
+              onClick={(e) => handleViewportClick(e, plane)}
+              onMouseMove={(e) => handleViewportMove(e, plane)}
+            />
+            <svg className="viewport-overlay" viewBox="0 0 100 100" preserveAspectRatio="none">
+              <line x1={cxPct} y1={0} x2={cxPct} y2={100} stroke="#22d3ee" strokeOpacity={0.35} strokeWidth={0.4} />
+              <line x1={0} y1={cyPct} x2={100} y2={cyPct} stroke="#22d3ee" strokeOpacity={0.35} strokeWidth={0.4} />
+              {ruler.plane === plane && ruler.p1 && (
+                <circle cx={ruler.p1.xPct * 100} cy={ruler.p1.yPct * 100} r={1.2} fill="#fbbf24" />
+              )}
+              {ruler.plane === plane && ruler.p1 && ruler.p2 && (
+                <>
+                  <line
+                    x1={ruler.p1.xPct * 100}
+                    y1={ruler.p1.yPct * 100}
+                    x2={ruler.p2.xPct * 100}
+                    y2={ruler.p2.yPct * 100}
+                    stroke="#fbbf24"
+                    strokeWidth={0.7}
+                  />
+                  <circle cx={ruler.p2.xPct * 100} cy={ruler.p2.yPct * 100} r={1.2} fill="#fbbf24" />
+                </>
+              )}
+            </svg>
+          </div>
+        </div>
+        <div className="viewport-footer">
+          <input
+            type="range"
+            min={0}
+            max={maxIdx}
+            value={idx}
+            onChange={(e) => setSlices((prev) => ({ ...prev, [plane]: Number(e.target.value) }))}
+          />
+        </div>
+      </div>
+    );
+  };
+
+  const riskBadgeClass =
+    analysis?.radiomics.risk_assessment.category === "High Suspicion"
+      ? "badge-rose"
+      : analysis?.radiomics.risk_assessment.category === "Indeterminate"
+        ? "badge-amber"
+        : "badge-green";
+
+  const riskBarColor =
+    analysis?.radiomics.risk_assessment.category === "High Suspicion"
+      ? "#f43f5e"
+      : analysis?.radiomics.risk_assessment.category === "Indeterminate"
+        ? "#f59e0b"
+        : "#10b981";
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="brand">
+          <div className="brand-icon">
+            <Activity size={17} />
+          </div>
+          <div>
+            <div className="brand-title">MedQuant Workstation</div>
+            <div className="brand-sub">3D DICOM MPR · IBSI Quantitative Radiomics · HL7 FHIR R4</div>
+          </div>
+        </div>
+
+        <div className="topbar-actions">
+          {study && (
+            <span className="badge badge-cyan">
+              {study.metadata.modality} · {study.metadata.shape.join("×")} ·{" "}
+              {study.metadata.spacing_mm.join("×")} mm
+            </span>
+          )}
+          <button className="btn btn-primary" onClick={() => void handleLoadPhantom()} disabled={loading}>
+            <Sparkles size={14} />
+            {loading ? "Loading..." : "Load 3D CT Phantom"}
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept=".dcm,.zip,application/dicom,application/zip"
+            style={{ display: "none" }}
+            onChange={handleUpload}
+          />
+          <button className="btn" onClick={() => fileInputRef.current?.click()} disabled={loading}>
+            <Upload size={14} />
+            Upload DICOM / ZIP
+          </button>
+        </div>
+      </header>
+
+      <div className="workspace">
+        {/* LEFT SIDEBAR: Study metadata, Window/Level, Segmentation Controls */}
+        <aside className="sidebar">
+          {study && (
+            <div className="card">
+              <div className="card-title">
+                <span>Study Metadata</span>
+                <span className="badge badge-green">
+                  <ShieldCheck size={11} /> PS3.15
+                </span>
+              </div>
+              <div className="kv-list">
+                <div className="kv-row">
+                  <span className="kv-label">Subject ID</span>
+                  <span className="kv-val">{study.metadata.patient_id}</span>
+                </div>
+                <div className="kv-row">
+                  <span className="kv-label">Modality</span>
+                  <span className="kv-val">{study.metadata.modality}</span>
+                </div>
+                <div className="kv-row">
+                  <span className="kv-label">Slices</span>
+                  <span className="kv-val">{study.metadata.slice_count}</span>
+                </div>
+                <div className="kv-row">
+                  <span className="kv-label">Spacing (mm)</span>
+                  <span className="kv-val">{study.metadata.spacing_mm.join(" / ")}</span>
+                </div>
+                <div className="kv-row">
+                  <span className="kv-label">HU Range</span>
+                  <span className="kv-val">
+                    {study.metadata.hu_range[0]} to {study.metadata.hu_range[1]}
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="card">
+            <div className="card-title">
+              <span>Window / Level (HU)</span>
+              <span style={{ fontFamily: "var(--mono)", color: "#22d3ee" }}>
+                W:{winWidth} L:{winLevel}
+              </span>
+            </div>
+            <div className="preset-grid">
+              {Object.entries(PRESETS).map(([key, p]) => (
+                <button
+                  key={key}
+                  className={`btn ${winWidth === p.w && winLevel === p.l ? "btn-active" : ""}`}
+                  onClick={() => {
+                    setWinWidth(p.w);
+                    setWinLevel(p.l);
+                  }}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+            <div className="slider-row">
+              <label>
+                <span>Window Width</span>
+                <span>{winWidth} HU</span>
+              </label>
+              <input
+                type="range"
+                min={50}
+                max={3000}
+                step={10}
+                value={winWidth}
+                onChange={(e) => setWinWidth(Number(e.target.value))}
+              />
+            </div>
+            <div className="slider-row">
+              <label>
+                <span>Window Level</span>
+                <span>{winLevel} HU</span>
+              </label>
+              <input
+                type="range"
+                min={-1000}
+                max={1000}
+                step={10}
+                value={winLevel}
+                onChange={(e) => setWinLevel(Number(e.target.value))}
+              />
+            </div>
+          </div>
+
+          <div className="card">
+            <div className="card-title">
+              <span>Interactive Tools</span>
+            </div>
+            <div className="preset-grid">
+              <button
+                className={`btn ${tool === "seed" ? "btn-active" : ""}`}
+                onClick={() => setTool("seed")}
+              >
+                <Crosshair size={13} /> 3D Seed ROI
+              </button>
+              <button
+                className={`btn ${tool === "ruler" ? "btn-active" : ""}`}
+                onClick={() => setTool("ruler")}
+              >
+                <Ruler size={13} /> Ruler (mm)
+              </button>
+            </div>
+
+            {study && study.default_seeds.length > 0 && (
+              <div style={{ marginTop: 8 }}>
+                <div className="card-title">Phantom Target Lesions</div>
+                {study.default_seeds.map((s, i) => (
+                  <button
+                    key={i}
+                    className="btn seed-btn"
+                    onClick={() => handlePresetSeed(s)}
+                    disabled={segmenting}
+                  >
+                    <span>{s.label}</span>
+                    <Crosshair size={12} />
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="input-row">
+              <div>
+                <div className="kv-label" style={{ fontSize: 10.5 }}>
+                  Min HU (opt)
+                </div>
+                <input
+                  className="num-input"
+                  placeholder="auto"
+                  value={lowerHu}
+                  onChange={(e) => setLowerHu(e.target.value)}
+                />
+              </div>
+              <div>
+                <div className="kv-label" style={{ fontSize: 10.5 }}>
+                  Max HU (opt)
+                </div>
+                <input
+                  className="num-input"
+                  placeholder="auto"
+                  value={upperHu}
+                  onChange={(e) => setUpperHu(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="slider-row" style={{ marginTop: 10 }}>
+              <label>
+                <span>Mask Overlay Opacity</span>
+                <span>{Math.round(overlayAlpha * 100)}%</span>
+              </label>
+              <input
+                type="range"
+                min={0}
+                max={0.85}
+                step={0.05}
+                value={overlayAlpha}
+                onChange={(e) => setOverlayAlpha(Number(e.target.value))}
+              />
+            </div>
+
+            <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
+              <button className={`btn ${showMask ? "btn-active" : ""}`} onClick={() => setShowMask((v) => !v)}>
+                <Layers size={13} /> {showMask ? "Mask On" : "Mask Off"}
+              </button>
+              <button className="btn" onClick={() => void handleClearMask()} disabled={!analysis}>
+                <Trash2 size={13} /> Clear
+              </button>
+            </div>
+          </div>
+        </aside>
+
+        {/* CENTER STAGE: Synchronized 3-Plane MPR Viewports */}
+        <main className="mpr-stage">
+          {error && <div className="error-banner">{error}</div>}
+          <div className="mpr-hud">
+            <span>
+              Mode:{" "}
+              <strong>{tool === "seed" ? "Click lesion to run 3D Region Growing" : "Click 2 points to measure (mm)"}</strong>
+            </span>
+            <span>
+              {probe ? (
+                <>
+                  Voxel ({probe.z}, {probe.y}, {probe.x}) · <strong>{probe.hu} HU</strong>
+                  {probe.in_mask ? " · [IN ROI]" : ""}
+                </>
+              ) : (
+                "Hover viewport for calibrated HU readout"
+              )}
+            </span>
+            {ruler.distMm !== null && (
+              <span>
+                Ruler ({ruler.plane}): <strong style={{ color: "#fbbf24" }}>{ruler.distMm} mm</strong>
+              </span>
+            )}
+          </div>
+
+          {study ? (
+            <div className="mpr-grid">
+              {renderViewport("axial", "AXIAL (Z)", true)}
+              {renderViewport("coronal", "CORONAL (Y)")}
+              {renderViewport("sagittal", "SAGITTAL (X)")}
+            </div>
+          ) : (
+            <div className="empty-state">
+              <Activity size={36} color="#22d3ee" />
+              <div>Load the 3D Thoracic CT Phantom or upload a DICOM series to begin.</div>
+            </div>
+          )}
+        </main>
+
+        {/* RIGHT INSPECTOR: IBSI Radiomics, HL7 FHIR R4 Bundle, HIPAA Audit */}
+        <aside className="inspector">
+          <div className="tabs">
+            <button
+              className={`tab-btn ${rightTab === "radiomics" ? "active" : ""}`}
+              onClick={() => setRightTab("radiomics")}
+            >
+              IBSI Radiomics
+            </button>
+            <button
+              className={`tab-btn ${rightTab === "fhir" ? "active" : ""}`}
+              onClick={() => setRightTab("fhir")}
+            >
+              HL7 FHIR R4
+            </button>
+            <button
+              className={`tab-btn ${rightTab === "audit" ? "active" : ""}`}
+              onClick={() => setRightTab("audit")}
+            >
+              HIPAA Audit
+            </button>
+          </div>
+
+          {rightTab === "radiomics" &&
+            (analysis ? (
+              <>
+                <div className="risk-box">
+                  <div className="card-title" style={{ marginBottom: 4 }}>
+                    <span>Research Stratification</span>
+                    <span className={`badge ${riskBadgeClass}`}>
+                      {analysis.radiomics.risk_assessment.category}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 12, fontWeight: 600 }}>
+                    {analysis.radiomics.risk_assessment.lung_rads_analog} · Score{" "}
+                    {analysis.radiomics.risk_assessment.score_0_to_100}/100
+                  </div>
+                  <div className="risk-bar-bg">
+                    <div
+                      className="risk-bar-fill"
+                      style={{
+                        width: `${analysis.radiomics.risk_assessment.score_0_to_100}%`,
+                        background: riskBarColor,
+                      }}
+                    />
+                  </div>
+                  <ul className="rationale-list">
+                    {analysis.radiomics.risk_assessment.rationale.map((r, i) => (
+                      <li key={i}>{r}</li>
+                    ))}
+                  </ul>
+                  <div className="disclaimer">{analysis.radiomics.risk_assessment.disclaimer}</div>
+                </div>
+
+                <div className="kpi-grid">
+                  <div className="kpi">
+                    <div className="kpi-label">RECIST 1.1 Axial</div>
+                    <div className="kpi-value">
+                      {analysis.radiomics.shape_3d.recist_axial_diameter_mm} mm
+                    </div>
+                  </div>
+                  <div className="kpi">
+                    <div className="kpi-label">3D Volume</div>
+                    <div className="kpi-value">{analysis.radiomics.shape_3d.volume_ml} mL</div>
+                  </div>
+                  <div className="kpi">
+                    <div className="kpi-label">Mean Attenuation</div>
+                    <div className="kpi-value">{analysis.radiomics.first_order.mean_hu} HU</div>
+                  </div>
+                  <div className="kpi">
+                    <div className="kpi-label">3D Sphericity (IBSI)</div>
+                    <div className="kpi-value">{analysis.radiomics.shape_3d.sphericity}</div>
+                  </div>
+                </div>
+
+                <div className="card">
+                  <div className="card-title">ROI Hounsfield Unit Histogram</div>
+                  <HistogramChart bins={analysis.radiomics.first_order.histogram} />
+                </div>
+
+                <div className="card">
+                  <div className="card-title">3D Shape &amp; Morphometry (IBSI)</div>
+                  <div className="kv-list">
+                    <div className="kv-row">
+                      <span className="kv-label">Voxel Count</span>
+                      <span className="kv-val">{analysis.radiomics.shape_3d.voxel_count}</span>
+                    </div>
+                    <div className="kv-row">
+                      <span className="kv-label">Volume (mm³)</span>
+                      <span className="kv-val">{analysis.radiomics.shape_3d.volume_mm3}</span>
+                    </div>
+                    <div className="kv-row">
+                      <span className="kv-label">Surface Area (mm²)</span>
+                      <span className="kv-val">{analysis.radiomics.shape_3d.surface_area_mm2}</span>
+                    </div>
+                    <div className="kv-row">
+                      <span className="kv-label">Max 3D Feret Diam.</span>
+                      <span className="kv-val">{analysis.radiomics.shape_3d.max_3d_diameter_mm} mm</span>
+                    </div>
+                    <div className="kv-row">
+                      <span className="kv-label">Equiv. Diameter</span>
+                      <span className="kv-val">{analysis.radiomics.shape_3d.equivalent_diameter_mm} mm</span>
+                    </div>
+                    <div className="kv-row">
+                      <span className="kv-label">Elongation / Flatness</span>
+                      <span className="kv-val">
+                        {analysis.radiomics.shape_3d.elongation} / {analysis.radiomics.shape_3d.flatness}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="card">
+                  <div className="card-title">First-Order Intensity (HU)</div>
+                  <div className="kv-list">
+                    <div className="kv-row">
+                      <span className="kv-label">Median / Std</span>
+                      <span className="kv-val">
+                        {analysis.radiomics.first_order.median_hu} / {analysis.radiomics.first_order.std_hu} HU
+                      </span>
+                    </div>
+                    <div className="kv-row">
+                      <span className="kv-label">P10 / P90 / IQR</span>
+                      <span className="kv-val">
+                        {analysis.radiomics.first_order.p10_hu} / {analysis.radiomics.first_order.p90_hu} /{" "}
+                        {analysis.radiomics.first_order.iqr_hu}
+                      </span>
+                    </div>
+                    <div className="kv-row">
+                      <span className="kv-label">Skewness / Kurtosis</span>
+                      <span className="kv-val">
+                        {analysis.radiomics.first_order.skewness} / {analysis.radiomics.first_order.kurtosis}
+                      </span>
+                    </div>
+                    <div className="kv-row">
+                      <span className="kv-label">Entropy (25 HU bins)</span>
+                      <span className="kv-val">{analysis.radiomics.first_order.entropy_bits} bits</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="card">
+                  <div className="card-title">3D GLCM Texture (13-dir IBSI)</div>
+                  <div className="kv-list">
+                    <div className="kv-row">
+                      <span className="kv-label">Contrast</span>
+                      <span className="kv-val">{analysis.radiomics.glcm_3d.contrast}</span>
+                    </div>
+                    <div className="kv-row">
+                      <span className="kv-label">Dissimilarity</span>
+                      <span className="kv-val">{analysis.radiomics.glcm_3d.dissimilarity}</span>
+                    </div>
+                    <div className="kv-row">
+                      <span className="kv-label">Homogeneity (IDM)</span>
+                      <span className="kv-val">{analysis.radiomics.glcm_3d.homogeneity}</span>
+                    </div>
+                    <div className="kv-row">
+                      <span className="kv-label">Energy (ASM)</span>
+                      <span className="kv-val">{analysis.radiomics.glcm_3d.energy}</span>
+                    </div>
+                    <div className="kv-row">
+                      <span className="kv-label">Correlation</span>
+                      <span className="kv-val">{analysis.radiomics.glcm_3d.correlation}</span>
+                    </div>
+                    <div className="kv-row">
+                      <span className="kv-label">Joint Entropy</span>
+                      <span className="kv-val">{analysis.radiomics.glcm_3d.joint_entropy}</span>
+                    </div>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="empty-state">
+                <Crosshair size={28} color="#22d3ee" />
+                <div>Click any lesion in the MPR viewport or select a phantom target to extract 3D radiomics.</div>
+              </div>
+            ))}
+
+          {rightTab === "fhir" &&
+            (analysis ? (
+              <div className="card">
+                <div className="card-title">
+                  <span>
+                    <FileCode2 size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
+                    HL7 FHIR R4 Bundle
+                  </span>
+                  <button className="btn btn-primary" onClick={downloadFhir}>
+                    <Download size={12} /> Export JSON
+                  </button>
+                </div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 8 }}>
+                  <span className="badge badge-cyan">ImagingStudy</span>
+                  <span className="badge badge-cyan">DiagnosticReport (LOINC 18748-4)</span>
+                  <span className="badge badge-green">7× Observation (UCUM / IBSI)</span>
+                </div>
+                <div className="code-block">{JSON.stringify(analysis.fhir_bundle, null, 2)}</div>
+              </div>
+            ) : (
+              <div className="empty-state">Run 3D segmentation first to generate an HL7 FHIR R4 report.</div>
+            ))}
+
+          {rightTab === "audit" &&
+            (study ? (
+              <div className="card">
+                <div className="card-title">
+                  <span>DICOM PS3.15 De-identification Log</span>
+                  <span className="badge badge-green">{study.deid_audit.length} tags</span>
+                </div>
+                <table className="audit-table">
+                  <thead>
+                    <tr>
+                      <th>Tag</th>
+                      <th>Keyword</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {study.deid_audit.map((row, i) => (
+                      <tr key={i}>
+                        <td style={{ fontFamily: "var(--mono)", color: "#22d3ee" }}>{row.tag}</td>
+                        <td>{row.keyword}</td>
+                        <td style={{ color: "var(--muted)" }}>{row.action}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="empty-state">No study loaded yet.</div>
+            ))}
+        </aside>
+      </div>
+    </div>
+  );
+}
+
+export default App;

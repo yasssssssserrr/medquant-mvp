@@ -1,0 +1,261 @@
+"""FastAPI backend for MedQuant — Quantitative DICOM, 3D Segmentation, IBSI Radiomics & FHIR R4."""
+
+from __future__ import annotations
+
+import uuid
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, Field
+
+from .dicom_engine import (
+    WINDOW_PRESETS,
+    VolumeStudy,
+    extract_mpr_slice,
+    generate_ct_phantom_series,
+    load_dicom_blobs,
+    render_mpr_png,
+)
+from .fhir_export import build_fhir_r4_bundle
+from .radiomics_engine import extract_radiomics, segment_lesion_3d
+from .storage import MedQuantStore
+
+DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+store = MedQuantStore(DATA_DIR / "medquant.db")
+
+app = FastAPI(
+    title="MedQuant API",
+    description="Quantitative Medical Imaging (DICOM MPR, 3D Segmentation, IBSI Radiomics, HL7 FHIR R4)",
+    version="1.0.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# In-memory volume cache for low-latency MPR slicing & 3D segmentation
+# shortcut: in-memory volume cache holds active studies per process; upgrade to disk-backed zarr/memmap for multi-worker production.
+STUDIES: dict[str, VolumeStudy] = {}
+MASKS: dict[str, np.ndarray] = {}
+LATEST_ANALYSIS: dict[str, dict[str, Any]] = {}
+
+
+class SegmentRequest(BaseModel):
+    z: int = Field(..., ge=0)
+    y: int = Field(..., ge=0)
+    x: int = Field(..., ge=0)
+    lower_hu: float | None = None
+    upper_hu: float | None = None
+    max_radius_mm: float = Field(default=35.0, ge=5.0, le=100.0)
+
+
+def _get_study_or_404(study_id: str) -> VolumeStudy:
+    study = STUDIES.get(study_id)
+    if study is None:
+        raise HTTPException(status_code=404, detail=f"Study '{study_id}' not loaded.")
+    return study
+
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "loaded_studies": len(STUDIES),
+        "window_presets": WINDOW_PRESETS,
+    }
+
+
+@app.get("/api/studies")
+def list_studies() -> dict[str, Any]:
+    return {
+        "studies": [
+            {
+                "study_id": s.study_id,
+                "metadata": s.metadata,
+                "default_seeds": s.default_seeds,
+                "has_mask": s.study_id in MASKS,
+            }
+            for s in STUDIES.values()
+        ]
+    }
+
+
+@app.post("/api/studies/phantom")
+def create_phantom_study(seed: int = Query(default=42, ge=0, le=99999)) -> dict[str, Any]:
+    """Generate a real 64-slice 3D thoracic CT DICOM series, apply HIPAA PS3.15 de-identification, and load it."""
+    study_id = f"ct-phantom-{seed}-{uuid.uuid4().hex[:6]}"
+    dcm_dir = DATA_DIR / "dicom" / study_id
+    paths, default_seeds = generate_ct_phantom_series(dcm_dir, seed=seed)
+    blobs = [(p.name, p.read_bytes()) for p in paths]
+    study = load_dicom_blobs(blobs, study_id=study_id, default_seeds=default_seeds)
+
+    STUDIES[study_id] = study
+    store.save_study(study_id, study.metadata, study.deid_audit, study.default_seeds)
+
+    return {
+        "study_id": study.study_id,
+        "metadata": study.metadata,
+        "deid_audit": study.deid_audit,
+        "default_seeds": study.default_seeds,
+    }
+
+
+@app.post("/api/studies/upload")
+async def upload_dicom_study(files: list[UploadFile] = File(...)) -> dict[str, Any]:
+    """Upload one or more DICOM (.dcm) files or a .zip archive of a DICOM series."""
+    if not files:
+        raise HTTPException(status_code=400, detail="No files uploaded.")
+
+    blobs: list[tuple[str, bytes]] = []
+    for f in files:
+        raw = await f.read()
+        if raw:
+            blobs.append((f.filename or "slice.dcm", raw))
+
+    study_id = f"dicom-{uuid.uuid4().hex[:8]}"
+    try:
+        study = load_dicom_blobs(blobs, study_id=study_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    STUDIES[study_id] = study
+    store.save_study(study_id, study.metadata, study.deid_audit, study.default_seeds)
+
+    return {
+        "study_id": study.study_id,
+        "metadata": study.metadata,
+        "deid_audit": study.deid_audit,
+        "default_seeds": study.default_seeds,
+    }
+
+
+@app.get("/api/studies/{study_id}")
+def get_study(study_id: str) -> dict[str, Any]:
+    study = _get_study_or_404(study_id)
+    return {
+        "study_id": study.study_id,
+        "metadata": study.metadata,
+        "deid_audit": study.deid_audit,
+        "default_seeds": study.default_seeds,
+        "has_mask": study_id in MASKS,
+        "latest_analysis": LATEST_ANALYSIS.get(study_id),
+    }
+
+
+@app.get("/api/studies/{study_id}/slice")
+def get_mpr_slice(
+    study_id: str,
+    plane: str = Query(default="axial", pattern="^(axial|coronal|sagittal)$"),
+    index: int = Query(default=0, ge=0),
+    window_width: float = Query(default=1500.0, gt=0.0),
+    window_level: float = Query(default=-600.0),
+    show_mask: bool = Query(default=True),
+    overlay_alpha: float = Query(default=0.38, ge=0.0, le=0.9),
+) -> Response:
+    study = _get_study_or_404(study_id)
+    mask = MASKS.get(study_id) if show_mask else None
+    png = render_mpr_png(
+        study.volume_hu,
+        plane=plane,
+        index=index,
+        window_width=window_width,
+        window_level=window_level,
+        mask_3d=mask,
+        overlay_alpha=overlay_alpha,
+    )
+    return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/studies/{study_id}/hu")
+def probe_hu(
+    study_id: str,
+    plane: str = Query(default="axial", pattern="^(axial|coronal|sagittal)$"),
+    index: int = Query(default=0, ge=0),
+    row: int = Query(..., ge=0),
+    col: int = Query(..., ge=0),
+) -> dict[str, Any]:
+    """Return exact calibrated Hounsfield Unit and 3D (z, y, x) voxel coordinate for an MPR image pixel."""
+    study = _get_study_or_404(study_id)
+    nz, ny, nx = study.volume_hu.shape
+    sl, idx = extract_mpr_slice(study.volume_hu, plane, index)
+    r = int(np.clip(row, 0, sl.shape[0] - 1))
+    c = int(np.clip(col, 0, sl.shape[1] - 1))
+
+    if plane == "axial":
+        z, y, x = idx, r, c
+    elif plane == "coronal":
+        z, y, x = (nz - 1 - r), idx, c
+    else:
+        z, y, x = (nz - 1 - r), c, idx
+
+    hu = float(study.volume_hu[z, y, x])
+    in_mask = bool(MASKS[study_id][z, y, x]) if study_id in MASKS else False
+    return {
+        "z": z,
+        "y": y,
+        "x": x,
+        "hu": round(hu, 1),
+        "in_mask": in_mask,
+    }
+
+
+@app.post("/api/studies/{study_id}/segment")
+def run_segmentation_and_radiomics(study_id: str, req: SegmentRequest) -> dict[str, Any]:
+    """Run 3D seeded region growing, extract IBSI radiomics, build HL7 FHIR R4 Bundle, and persist."""
+    study = _get_study_or_404(study_id)
+    mask, seg_info = segment_lesion_3d(
+        study.volume_hu,
+        study.spacing_mm,
+        seed_zyx=(req.z, req.y, req.x),
+        lower_hu=req.lower_hu,
+        upper_hu=req.upper_hu,
+        max_radius_mm=req.max_radius_mm,
+    )
+    if seg_info["voxel_count"] < 2:
+        raise HTTPException(
+            status_code=422,
+            detail="Segmented ROI is too small (< 2 voxels). Try clicking directly on a lesion or widening HU bounds.",
+        )
+
+    radiomics = extract_radiomics(study.volume_hu, mask, study.spacing_mm)
+    fhir_bundle = build_fhir_r4_bundle(study.metadata, seg_info, radiomics)
+
+    analysis_id = f"an-{uuid.uuid4().hex[:8]}"
+    MASKS[study_id] = mask
+    result = {
+        "analysis_id": analysis_id,
+        "study_id": study_id,
+        "segmentation": seg_info,
+        "radiomics": radiomics,
+        "fhir_bundle": fhir_bundle,
+    }
+    LATEST_ANALYSIS[study_id] = result
+    store.save_analysis(analysis_id, study_id, seg_info, radiomics, fhir_bundle)
+    return result
+
+
+@app.get("/api/studies/{study_id}/fhir")
+def get_fhir_bundle(study_id: str) -> JSONResponse:
+    _get_study_or_404(study_id)
+    analysis = LATEST_ANALYSIS.get(study_id)
+    if analysis is None:
+        raise HTTPException(status_code=404, detail="No segmentation analysis yet. Run segmentation first.")
+    return JSONResponse(
+        content=analysis["fhir_bundle"],
+        media_type="application/fhir+json",
+    )
+
+
+@app.delete("/api/studies/{study_id}/mask")
+def clear_mask(study_id: str) -> dict[str, str]:
+    _get_study_or_404(study_id)
+    MASKS.pop(study_id, None)
+    return {"status": "cleared"}

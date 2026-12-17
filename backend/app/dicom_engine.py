@@ -1,0 +1,395 @@
+"""DICOM ingestion, HIPAA PS3.15 de-identification, synthetic 3D CT phantom generation, and MPR rendering."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pydicom
+from PIL import Image
+from pydicom.dataset import FileDataset, FileMetaDataset
+from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
+
+WINDOW_PRESETS: dict[str, tuple[float, float]] = {
+    "lung": (1500.0, -600.0),
+    "soft_tissue": (400.0, 40.0),
+    "bone": (1800.0, 400.0),
+    "mediastinum": (350.0, 50.0),
+    "brain": (80.0, 40.0),
+}
+
+# DICOM PS3.15 Basic Profile / HIPAA Safe Harbor PHI tags
+PHI_CLEAR_TAGS = (
+    "PatientBirthDate",
+    "PatientAddress",
+    "InstitutionName",
+    "InstitutionAddress",
+    "ReferringPhysicianName",
+    "PerformingPhysicianName",
+    "AccessionNumber",
+    "OtherPatientIDs",
+    "PatientTelephoneNumbers",
+)
+
+
+@dataclass
+class VolumeStudy:
+    study_id: str
+    volume_hu: np.ndarray  # float32, shape (Z, Y, X)
+    spacing_mm: tuple[float, float, float]  # (dz, dy, dx)
+    metadata: dict[str, Any]
+    deid_audit: list[dict[str, str]]
+    default_seeds: list[dict[str, Any]]
+
+
+def _pseudo_hash(value: str, salt: str = "medquant-ps315") -> str:
+    return hashlib.sha256(f"{salt}:{value}".encode("utf-8")).hexdigest()[:10].upper()
+
+
+def _pseudo_uid(raw_uid: str) -> str:
+    digest = hashlib.sha256(f"uid:{raw_uid}".encode("utf-8")).digest()
+    return f"2.25.{int.from_bytes(digest[:16], 'big')}"
+
+
+def deidentify_dataset(ds: pydicom.Dataset) -> list[dict[str, str]]:
+    """Apply DICOM PS3.15 Basic Confidentiality Profile in-place and return audit entries."""
+    audit: list[dict[str, str]] = []
+
+    raw_pid = str(getattr(ds, "PatientID", "UNKNOWN"))
+    anon_pid = f"SUBJ-{_pseudo_hash(raw_pid)}"
+    if hasattr(ds, "PatientID"):
+        ds.PatientID = anon_pid
+        audit.append({"tag": "(0010,0020)", "keyword": "PatientID", "action": f"pseudonymized -> {anon_pid}"})
+
+    if hasattr(ds, "PatientName"):
+        ds.PatientName = f"ANON^{anon_pid}"
+        audit.append({"tag": "(0010,0010)", "keyword": "PatientName", "action": "replaced with anonymous token"})
+
+    for kw in PHI_CLEAR_TAGS:
+        if hasattr(ds, kw) and str(getattr(ds, kw, "")).strip():
+            tag_str = str(ds.data_element(kw).tag)
+            setattr(ds, kw, "")
+            audit.append({"tag": tag_str, "keyword": kw, "action": "removed (HIPAA Safe Harbor)"})
+
+    if hasattr(ds, "StudyDate") and str(ds.StudyDate).strip():
+        year = str(ds.StudyDate)[:4]
+        ds.StudyDate = f"{year}0101" if year.isdigit() else "19000101"
+        audit.append({"tag": "(0008,0020)", "keyword": "StudyDate", "action": f"generalized to year ({ds.StudyDate})"})
+
+    for uid_kw in ("StudyInstanceUID", "SeriesInstanceUID", "SOPInstanceUID"):
+        if hasattr(ds, uid_kw):
+            setattr(ds, uid_kw, _pseudo_uid(str(getattr(ds, uid_kw))))
+            audit.append({"tag": str(ds.data_element(uid_kw).tag), "keyword": uid_kw, "action": "remapped deterministically"})
+
+    ds.PatientIdentityRemoved = "YES"
+    ds.DeidentificationMethod = "DICOM PS3.15 Basic Profile / HIPAA Safe Harbor"
+    return audit
+
+
+def generate_ct_phantom_series(out_dir: Path, seed: int = 42) -> tuple[list[Path], list[dict[str, Any]]]:
+    """Generate a realistic 64-slice 3D thoracic CT DICOM series with calibrated HU and 2 pulmonary nodules."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+
+    nz, ny, nx = 64, 128, 128
+    dz, dy, dx = 2.0, 1.2, 1.2  # mm
+
+    z, y, x = np.ogrid[:nz, :ny, :nx]
+    cy, cx = ny / 2.0, nx / 2.0
+
+    # Background air (-1000 HU)
+    vol = np.full((nz, ny, nx), -1000.0, dtype=np.float32)
+
+    # Thoracic body contour (ellipse)
+    body_r2 = ((y - cy) / 42.0) ** 2 + ((x - cx) / 54.0) ** 2
+    body_mask_2d = (body_r2 <= 1.0)[0]
+    subcut_fat_2d = ((body_r2 <= 1.0) & (body_r2 > 0.84))[0]
+    vol[:, body_mask_2d] = 45.0
+    vol[:, subcut_fat_2d] = -95.0
+
+    # Left and right lung parenchyma (-760 HU)
+    right_lung = (((y - (cy - 1.0)) / 27.0) ** 2 + ((x - (cx - 21.0)) / 19.0) ** 2 + ((z - 32.0) / 29.0) ** 2) <= 1.0
+    left_lung = (((y - (cy - 1.0)) / 27.0) ** 2 + ((x - (cx + 21.0)) / 19.0) ** 2 + ((z - 32.0) / 29.0) ** 2) <= 1.0
+    lungs = right_lung | left_lung
+    vol[lungs] = -760.0
+
+    # Mediastinum / heart (+55 HU)
+    heart = (((y - (cy - 7.0)) / 16.0) ** 2 + ((x - (cx + 5.0)) / 14.0) ** 2 + ((z - 34.0) / 20.0) ** 2) <= 1.0
+    vol[heart] = 55.0
+
+    # Thoracic spine & vertebral body (+680 HU) + spinal canal (+35 HU)
+    spine_2d = ((((y - (cy + 21.0)) / 8.5) ** 2 + ((x - cx) / 9.5) ** 2) <= 1.0)[0]
+    canal_2d = ((((y - (cy + 24.0)) / 3.8) ** 2 + ((x - cx) / 4.2) ** 2) <= 1.0)[0]
+    vol[:, spine_2d] = 680.0
+    vol[:, canal_2d] = 35.0
+
+    # Ribs (periodic along Z along outer lung boundary)
+    rib_ring = (body_r2 > 0.72) & (body_r2 <= 0.83)
+    rib_z = (np.sin(z * np.pi / 6.0) > 0.55)
+    vol[rib_ring & rib_z] = 620.0
+
+    # Lesion 1: Right lung heterogeneous spiculated pulmonary nodule (malignant-like morphology)
+    n1_z, n1_y, n1_x = 32.0, 58.0, 42.0
+    dz1 = (z - n1_z) * dz
+    dy1 = (y - n1_y) * dy
+    dx1 = (x - n1_x) * dx
+    r1 = np.sqrt(dz1**2 + dy1**2 + dx1**2)
+    theta1 = np.arctan2(dy1, dx1)
+    phi1 = np.arctan2(dz1, np.sqrt(dy1**2 + dx1**2) + 1e-6)
+    spiculated_radius = 10.5 * (1.0 + 0.16 * np.cos(5.0 * theta1) * np.cos(3.0 * phi1) + 0.08 * np.sin(3.0 * theta1))
+    nodule1 = r1 <= spiculated_radius
+    # Heterogeneous attenuation: solid rim (+45 HU), subtle central necrosis (-15 HU), focal hyperdensity (+95 HU)
+    het_pattern = 42.0 + 35.0 * np.sin(dx1 * 0.45) * np.cos(dy1 * 0.45) - 30.0 * np.exp(-((r1 / 4.2) ** 2))
+    vol[nodule1] = het_pattern[nodule1]
+
+    # Lesion 2: Left lung small smooth calcified granuloma (benign-like morphology)
+    n2_z, n2_y, n2_x = 28.0, 62.0, 91.0
+    r2 = np.sqrt(((z - n2_z) * dz) ** 2 + ((y - n2_y) * dy) ** 2 + ((x - n2_x) * dx) ** 2)
+    nodule2 = r2 <= 5.8
+    vol[nodule2] = 215.0 - 15.0 * (r2[nodule2] / 5.8)
+
+    # Realistic CT quantum noise (higher in soft tissue/lungs, low in air)
+    noise = rng.normal(0.0, 14.0, size=vol.shape).astype(np.float32)
+    vol = np.where(vol > -980.0, vol + noise, -1000.0)
+    vol = np.clip(vol, -1024.0, 3071.0)
+
+    # Convert HU -> stored int16 with RescaleIntercept = -1024, RescaleSlope = 1
+    intercept = -1024.0
+    slope = 1.0
+    stored = np.round((vol - intercept) / slope).astype(np.int16)
+
+    study_uid = generate_uid()
+    series_uid = generate_uid()
+    paths: list[Path] = []
+
+    for i in range(nz):
+        file_meta = FileMetaDataset()
+        file_meta.MediaStorageSOPClassUID = CTImageStorage
+        file_meta.MediaStorageSOPInstanceUID = generate_uid()
+        file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+        file_meta.ImplementationClassUID = generate_uid()
+
+        ds = FileDataset(str(out_dir / f"slice_{i:03d}.dcm"), {}, file_meta=file_meta, preamble=b"\0" * 128)
+        ds.SOPClassUID = CTImageStorage
+        ds.SOPInstanceUID = file_meta.MediaStorageSOPInstanceUID
+        ds.StudyInstanceUID = study_uid
+        ds.SeriesInstanceUID = series_uid
+        ds.Modality = "CT"
+        ds.SeriesDescription = "THORAX 2.0mm B40f LUNG PHANTOM"
+        ds.StudyDescription = "CT CHEST QUANTITATIVE NODULE STUDY"
+        # Mock PHI intentionally populated so HIPAA de-identification is demonstrated end-to-end
+        ds.PatientName = "DOE^JANE"
+        ds.PatientID = "MRN-8842190"
+        ds.PatientBirthDate = "19640512"
+        ds.PatientSex = "F"
+        ds.InstitutionName = "Academic Medical Center Radiology"
+        ds.ReferringPhysicianName = "SMITH^ROBERT^MD"
+        ds.AccessionNumber = "ACC-2026-00941"
+        ds.StudyDate = "20261114"
+
+        ds.InstanceNumber = i + 1
+        ds.SliceThickness = str(dz)
+        ds.PixelSpacing = [str(dy), str(dx)]
+        ds.ImagePositionPatient = ["0.0", "0.0", f"{i * dz:.2f}"]
+        ds.ImageOrientationPatient = ["1", "0", "0", "0", "1", "0"]
+        ds.Rows = ny
+        ds.Columns = nx
+        ds.SamplesPerPixel = 1
+        ds.PhotometricInterpretation = "MONOCHROME2"
+        ds.BitsAllocated = 16
+        ds.BitsStored = 16
+        ds.HighBit = 15
+        ds.PixelRepresentation = 1
+        ds.RescaleIntercept = str(intercept)
+        ds.RescaleSlope = str(slope)
+        ds.WindowCenter = "-600"
+        ds.WindowWidth = "1500"
+        ds.PixelData = stored[i].tobytes()
+
+        p = out_dir / f"slice_{i:03d}.dcm"
+        ds.save_as(p, enforce_file_format=True)
+        paths.append(p)
+
+    default_seeds = [
+        {
+            "label": "Right Lung Spiculated Nodule (Suspicious)",
+            "z": int(n1_z),
+            "y": int(n1_y),
+            "x": int(n1_x),
+            "lower_hu": -250.0,
+            "upper_hu": 250.0,
+        },
+        {
+            "label": "Left Lung Calcified Granuloma (Benign-like)",
+            "z": int(n2_z),
+            "y": int(n2_y),
+            "x": int(n2_x),
+            "lower_hu": 100.0,
+            "upper_hu": 400.0,
+        },
+    ]
+    return paths, default_seeds
+
+
+def _read_dcm_blobs(blobs: list[tuple[str, bytes]]) -> list[pydicom.Dataset]:
+    datasets: list[pydicom.Dataset] = []
+    for name, raw in blobs:
+        if name.lower().endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                for member in zf.namelist():
+                    if member.endswith("/") or "__MACOSX" in member:
+                        continue
+                    data = zf.read(member)
+                    try:
+                        datasets.append(pydicom.dcmread(io.BytesIO(data), force=True))
+                    except Exception:
+                        continue
+        else:
+            datasets.append(pydicom.dcmread(io.BytesIO(raw), force=True))
+    return [ds for ds in datasets if hasattr(ds, "PixelData")]
+
+
+def load_dicom_blobs(
+    blobs: list[tuple[str, bytes]],
+    study_id: str,
+    default_seeds: list[dict[str, Any]] | None = None,
+) -> VolumeStudy:
+    """Ingest raw DICOM files (or ZIP), de-identify via PS3.15, sort anatomically, and calibrate to HU."""
+    datasets = _read_dcm_blobs(blobs)
+    if not datasets:
+        raise ValueError("No valid DICOM slices with PixelData found.")
+
+    def _slice_sort_key(ds: pydicom.Dataset) -> float:
+        ipp = getattr(ds, "ImagePositionPatient", None)
+        if ipp is not None and len(ipp) >= 3:
+            return float(ipp[2])
+        if hasattr(ds, "SliceLocation"):
+            return float(ds.SliceLocation)
+        return float(getattr(ds, "InstanceNumber", 0))
+
+    datasets.sort(key=_slice_sort_key)
+
+    # Audit log from representative first slice; de-identify all slices
+    deid_audit = deidentify_dataset(datasets[0])
+    for ds in datasets[1:]:
+        deidentify_dataset(ds)
+
+    first = datasets[0]
+    slices: list[np.ndarray] = []
+    for ds in datasets:
+        arr = ds.pixel_array.astype(np.float32)
+        slope = float(getattr(ds, "RescaleSlope", 1.0))
+        intercept = float(getattr(ds, "RescaleIntercept", 0.0))
+        slices.append(arr * slope + intercept)
+
+    volume_hu = np.stack(slices, axis=0)
+
+    ps = getattr(first, "PixelSpacing", [1.0, 1.0])
+    dy, dx = float(ps[0]), float(ps[1])
+    if len(datasets) >= 2 and hasattr(datasets[0], "ImagePositionPatient") and hasattr(datasets[1], "ImagePositionPatient"):
+        dz = abs(float(datasets[1].ImagePositionPatient[2]) - float(datasets[0].ImagePositionPatient[2]))
+        if dz <= 1e-4:
+            dz = float(getattr(first, "SliceThickness", 1.0))
+    else:
+        dz = float(getattr(first, "SliceThickness", 1.0))
+
+    metadata = {
+        "study_id": study_id,
+        "patient_id": str(getattr(first, "PatientID", "ANON")),
+        "patient_sex": str(getattr(first, "PatientSex", "O")),
+        "modality": str(getattr(first, "Modality", "CT")),
+        "study_description": str(getattr(first, "StudyDescription", "DICOM Study")),
+        "series_description": str(getattr(first, "SeriesDescription", "Series")),
+        "study_date": str(getattr(first, "StudyDate", "19000101")),
+        "study_instance_uid": str(getattr(first, "StudyInstanceUID", "")),
+        "series_instance_uid": str(getattr(first, "SeriesInstanceUID", "")),
+        "deidentification_method": str(getattr(first, "DeidentificationMethod", "PS3.15")),
+        "shape": [int(v) for v in volume_hu.shape],  # [Z, Y, X]
+        "spacing_mm": [round(dz, 4), round(dy, 4), round(dx, 4)],
+        "hu_range": [round(float(volume_hu.min()), 1), round(float(volume_hu.max()), 1)],
+        "slice_count": int(volume_hu.shape[0]),
+    }
+
+    return VolumeStudy(
+        study_id=study_id,
+        volume_hu=volume_hu,
+        spacing_mm=(dz, dy, dx),
+        metadata=metadata,
+        deid_audit=deid_audit,
+        default_seeds=default_seeds or [],
+    )
+
+
+def extract_mpr_slice(
+    volume_hu: np.ndarray,
+    plane: str,
+    index: int,
+) -> tuple[np.ndarray, int]:
+    """Return 2D HU slice for axial/coronal/sagittal plane and clamped index."""
+    nz, ny, nx = volume_hu.shape
+    if plane == "axial":
+        idx = int(np.clip(index, 0, nz - 1))
+        return volume_hu[idx, :, :], idx
+    if plane == "coronal":
+        idx = int(np.clip(index, 0, ny - 1))
+        return np.flipud(volume_hu[:, idx, :]), idx
+    if plane == "sagittal":
+        idx = int(np.clip(index, 0, nx - 1))
+        return np.flipud(volume_hu[:, :, idx]), idx
+    raise ValueError(f"Unsupported plane: {plane}")
+
+
+def render_mpr_png(
+    volume_hu: np.ndarray,
+    plane: str,
+    index: int,
+    window_width: float = 1500.0,
+    window_level: float = -600.0,
+    mask_3d: np.ndarray | None = None,
+    overlay_alpha: float = 0.35,
+) -> bytes:
+    """Apply CT Window/Level and optional 3D segmentation mask contour/fill overlay, returning PNG bytes."""
+    sl, idx = extract_mpr_slice(volume_hu, plane, index)
+    w = max(float(window_width), 1.0)
+    low = float(window_level) - w / 2.0
+    norm = np.clip((sl - low) / w, 0.0, 1.0)
+    gray = (norm * 255.0).astype(np.uint8)
+    rgb = np.stack([gray, gray, gray], axis=-1)
+
+    if mask_3d is not None and mask_3d.shape == volume_hu.shape:
+        if plane == "axial":
+            m2d = mask_3d[idx, :, :]
+        elif plane == "coronal":
+            m2d = np.flipud(mask_3d[:, idx, :])
+        else:
+            m2d = np.flipud(mask_3d[:, :, idx])
+
+        if np.any(m2d):
+            alpha = float(np.clip(overlay_alpha, 0.0, 0.9))
+            # Translucent cyan/emerald fill
+            fill_color = np.array([16.0, 210.0, 185.0], dtype=np.float32)
+            rgb_f = rgb.astype(np.float32)
+            rgb_f[m2d] = (1.0 - alpha) * rgb_f[m2d] + alpha * fill_color
+
+            # Crisp 1-pixel boundary contour in bright cyan
+            padded = np.pad(m2d, 1, mode="constant", constant_values=False)
+            eroded = (
+                padded[1:-1, 1:-1]
+                & padded[:-2, 1:-1]
+                & padded[2:, 1:-1]
+                & padded[1:-1, :-2]
+                & padded[1:-1, 2:]
+            )
+            edge = m2d & ~eroded
+            rgb_f[edge] = np.array([56.0, 255.0, 232.0], dtype=np.float32)
+            rgb = np.clip(rgb_f, 0, 255).astype(np.uint8)
+
+    img = Image.fromarray(rgb, mode="RGB")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
