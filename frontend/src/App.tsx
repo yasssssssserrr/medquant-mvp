@@ -480,9 +480,13 @@ export function App() {
     <div className="app-shell">
       <header className="topbar">
         <div className="brand">
-          <div className="brand-icon">
-            <Activity size={17} />
-          </div>
+          <img
+            src="/logo.png"
+            alt="MedQuant Logo"
+            width={34}
+            height={34}
+            style={{ borderRadius: 8, objectFit: "cover", border: "1px solid var(--color-border-strong)" }}
+          />
           <div>
             <div className="brand-title">MedQuant Workstation</div>
             <div className="brand-sub">3D DICOM MPR · IBSI Quantitative Radiomics · HL7 FHIR R4</div>

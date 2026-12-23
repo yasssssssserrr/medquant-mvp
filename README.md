@@ -1,6 +1,6 @@
 <div align="center">
 
-<!-- Replace with your generated Nano Banana logo: ![MedQuant Logo](docs/logo.png) -->
+<img src="docs/logo.png" alt="MedQuant Logo" width="220" />
 
 # MedQuant
 
