@@ -102,6 +102,14 @@ export function App() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const probeTimerRef = useRef<number | null>(null);
+  const activeStudyIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    activeStudyIdRef.current = study?.study_id ?? null;
+    return () => {
+      if (probeTimerRef.current) window.clearTimeout(probeTimerRef.current);
+    };
+  }, [study?.study_id]);
 
   const initStudyState = useCallback((data: StudyResponse) => {
     setStudy(data);
@@ -166,6 +174,29 @@ export function App() {
 
   const runSeed = async (z: number, y: number, x: number, lo?: number | null, hi?: number | null) => {
     if (!study) return;
+    let parsedLo: number | null = lo ?? null;
+    let parsedHi: number | null = hi ?? null;
+    if (lo === undefined && lowerHu.trim()) {
+      const n = Number(lowerHu);
+      if (!Number.isFinite(n)) {
+        setError("Min HU must be a valid number.");
+        return;
+      }
+      parsedLo = n;
+    }
+    if (hi === undefined && upperHu.trim()) {
+      const n = Number(upperHu);
+      if (!Number.isFinite(n)) {
+        setError("Max HU must be a valid number.");
+        return;
+      }
+      parsedHi = n;
+    }
+    if (parsedLo !== null && parsedHi !== null && parsedLo > parsedHi) {
+      setError("Min HU cannot be greater than Max HU.");
+      return;
+    }
+
     setSegmenting(true);
     setError(null);
     try {
@@ -173,8 +204,8 @@ export function App() {
         z,
         y,
         x,
-        lower_hu: lo ?? (lowerHu.trim() ? Number(lowerHu) : null),
-        upper_hu: hi ?? (upperHu.trim() ? Number(upperHu) : null),
+        lower_hu: parsedLo,
+        upper_hu: parsedHi,
       });
       setAnalysis(res);
       setShowMask(true);
@@ -282,17 +313,19 @@ export function App() {
     const pt = mapPointerToVoxel(e, plane);
     if (!pt) return;
     if (probeTimerRef.current) window.clearTimeout(probeTimerRef.current);
+    const sid = study.study_id;
     const idx = slices[plane];
     probeTimerRef.current = window.setTimeout(() => {
-      void probeHu(study.study_id, plane, idx, pt.row, pt.col)
-        .then(setProbe)
+      void probeHu(sid, plane, idx, pt.row, pt.col)
+        .then((res) => {
+          if (activeStudyIdRef.current === sid) setProbe(res);
+        })
         .catch(() => {});
     }, 35);
   };
 
   const handleWheel = (e: React.WheelEvent, plane: Plane) => {
     if (!study) return;
-    e.preventDefault();
     const [nz, ny, nx] = study.metadata.shape;
     const maxIdx = plane === "axial" ? nz - 1 : plane === "coronal" ? ny - 1 : nx - 1;
     const delta = e.deltaY > 0 ? 1 : -1;
@@ -312,11 +345,11 @@ export function App() {
     // Physical aspect ratio (width / height) so coronal & sagittal aren't squashed
     const physW = plane === "sagittal" ? ny * dy : nx * dx;
     const physH = plane === "axial" ? ny * dy : nz * dz;
-    const aspectRatio = `${physW} / ${physH}`;
+    const ar = physW / physH;
 
-    // Crosshair fractions
-    const cxPct = plane === "sagittal" ? (slices.coronal / ny) * 100 : (slices.sagittal / nx) * 100;
-    const cyPct = plane === "axial" ? (slices.coronal / ny) * 100 : ((nz - 1 - slices.axial) / nz) * 100;
+    // Crosshair fractions centered on voxel
+    const cxPct = plane === "sagittal" ? ((slices.coronal + 0.5) / ny) * 100 : ((slices.sagittal + 0.5) / nx) * 100;
+    const cyPct = plane === "axial" ? ((slices.coronal + 0.5) / ny) * 100 : ((nz - 1 - slices.axial + 0.5) / nz) * 100;
 
     const url = sliceImageUrl(
       study.study_id,
@@ -338,7 +371,7 @@ export function App() {
           </span>
         </div>
         <div className="viewport-canvas-wrap">
-          <div className="viewport-img-box" style={{ aspectRatio, height: primary ? "92%" : "88%" }}>
+          <div className="viewport-img-box" style={{ "--ar": ar } as React.CSSProperties}>
             <img
               src={url}
               alt={`${plane} slice ${idx}`}

@@ -36,16 +36,27 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 # In-memory volume cache for low-latency MPR slicing & 3D segmentation
-# shortcut: in-memory volume cache holds active studies per process; upgrade to disk-backed zarr/memmap for multi-worker production.
+# shortcut: in-memory volume cache holds up to MAX_CACHED_STUDIES per process; upgrade to disk-backed zarr/memmap for multi-worker production.
+MAX_CACHED_STUDIES = 8
 STUDIES: dict[str, VolumeStudy] = {}
 MASKS: dict[str, np.ndarray] = {}
 LATEST_ANALYSIS: dict[str, dict[str, Any]] = {}
+
+
+def _cache_study(study: VolumeStudy) -> None:
+    STUDIES.pop(study.study_id, None)
+    STUDIES[study.study_id] = study
+    while len(STUDIES) > MAX_CACHED_STUDIES:
+        oldest_id = next(iter(STUDIES))
+        STUDIES.pop(oldest_id, None)
+        MASKS.pop(oldest_id, None)
+        LATEST_ANALYSIS.pop(oldest_id, None)
 
 
 class SegmentRequest(BaseModel):
@@ -91,20 +102,21 @@ def list_studies() -> dict[str, Any]:
 @app.post("/api/studies/phantom")
 def create_phantom_study(seed: int = Query(default=42, ge=0, le=99999)) -> dict[str, Any]:
     """Generate a real 64-slice 3D thoracic CT DICOM series, apply HIPAA PS3.15 de-identification, and load it."""
-    study_id = f"ct-phantom-{seed}-{uuid.uuid4().hex[:6]}"
-    dcm_dir = DATA_DIR / "dicom" / study_id
-    paths, default_seeds = generate_ct_phantom_series(dcm_dir, seed=seed)
-    blobs = [(p.name, p.read_bytes()) for p in paths]
-    study = load_dicom_blobs(blobs, study_id=study_id, default_seeds=default_seeds)
-
-    STUDIES[study_id] = study
-    store.save_study(study_id, study.metadata, study.deid_audit, study.default_seeds)
+    study_id = f"ct-phantom-{seed}"
+    existing = STUDIES.get(study_id)
+    if existing is None:
+        dcm_dir = DATA_DIR / "dicom" / study_id
+        paths, default_seeds = generate_ct_phantom_series(dcm_dir, seed=seed)
+        blobs = [(p.name, p.read_bytes()) for p in paths]
+        existing = load_dicom_blobs(blobs, study_id=study_id, default_seeds=default_seeds)
+        store.save_study(study_id, existing.metadata, existing.deid_audit, existing.default_seeds)
+    _cache_study(existing)
 
     return {
-        "study_id": study.study_id,
-        "metadata": study.metadata,
-        "deid_audit": study.deid_audit,
-        "default_seeds": study.default_seeds,
+        "study_id": existing.study_id,
+        "metadata": existing.metadata,
+        "deid_audit": existing.deid_audit,
+        "default_seeds": existing.default_seeds,
     }
 
 
@@ -126,7 +138,7 @@ async def upload_dicom_study(files: list[UploadFile] = File(...)) -> dict[str, A
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    STUDIES[study_id] = study
+    _cache_study(study)
     store.save_study(study_id, study.metadata, study.deid_audit, study.default_seeds)
 
     return {
@@ -258,4 +270,5 @@ def get_fhir_bundle(study_id: str) -> JSONResponse:
 def clear_mask(study_id: str) -> dict[str, str]:
     _get_study_or_404(study_id)
     MASKS.pop(study_id, None)
+    LATEST_ANALYSIS.pop(study_id, None)
     return {"status": "cleared"}

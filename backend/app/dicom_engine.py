@@ -236,11 +236,23 @@ def generate_ct_phantom_series(out_dir: Path, seed: int = 42) -> tuple[list[Path
     return paths, default_seeds
 
 
+def _safe_float(val: Any, default: float) -> float:
+    try:
+        s = str(val).strip()
+        return float(s) if s else default
+    except (TypeError, ValueError):
+        return default
+
+
 def _read_dcm_blobs(blobs: list[tuple[str, bytes]]) -> list[pydicom.Dataset]:
     datasets: list[pydicom.Dataset] = []
     for name, raw in blobs:
         if name.lower().endswith(".zip"):
-            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            try:
+                zf = zipfile.ZipFile(io.BytesIO(raw))
+            except zipfile.BadZipFile as exc:
+                raise ValueError(f"Invalid ZIP archive: {name}") from exc
+            with zf:
                 for member in zf.namelist():
                     if member.endswith("/") or "__MACOSX" in member:
                         continue
@@ -250,7 +262,10 @@ def _read_dcm_blobs(blobs: list[tuple[str, bytes]]) -> list[pydicom.Dataset]:
                     except Exception:
                         continue
         else:
-            datasets.append(pydicom.dcmread(io.BytesIO(raw), force=True))
+            try:
+                datasets.append(pydicom.dcmread(io.BytesIO(raw), force=True))
+            except Exception:
+                continue
     return [ds for ds in datasets if hasattr(ds, "PixelData")]
 
 
@@ -267,10 +282,14 @@ def load_dicom_blobs(
     def _slice_sort_key(ds: pydicom.Dataset) -> float:
         ipp = getattr(ds, "ImagePositionPatient", None)
         if ipp is not None and len(ipp) >= 3:
-            return float(ipp[2])
+            z_val = _safe_float(ipp[2], float("nan"))
+            if not np.isnan(z_val):
+                return z_val
         if hasattr(ds, "SliceLocation"):
-            return float(ds.SliceLocation)
-        return float(getattr(ds, "InstanceNumber", 0))
+            loc = _safe_float(ds.SliceLocation, float("nan"))
+            if not np.isnan(loc):
+                return loc
+        return _safe_float(getattr(ds, "InstanceNumber", 0), 0.0)
 
     datasets.sort(key=_slice_sort_key)
 
@@ -281,22 +300,35 @@ def load_dicom_blobs(
 
     first = datasets[0]
     slices: list[np.ndarray] = []
+    expected_shape: tuple[int, int] | None = None
     for ds in datasets:
         arr = ds.pixel_array.astype(np.float32)
-        slope = float(getattr(ds, "RescaleSlope", 1.0))
-        intercept = float(getattr(ds, "RescaleIntercept", 0.0))
+        if arr.ndim != 2:
+            raise ValueError(f"Only 2D single-frame grayscale DICOM slices are supported (got {arr.ndim}D).")
+        if expected_shape is None:
+            expected_shape = arr.shape
+        elif arr.shape != expected_shape:
+            raise ValueError(f"Mismatched slice dimensions in series: expected {expected_shape}, got {arr.shape}.")
+        slope = _safe_float(getattr(ds, "RescaleSlope", 1.0), 1.0)
+        intercept = _safe_float(getattr(ds, "RescaleIntercept", 0.0), 0.0)
         slices.append(arr * slope + intercept)
 
     volume_hu = np.stack(slices, axis=0)
 
     ps = getattr(first, "PixelSpacing", [1.0, 1.0])
-    dy, dx = float(ps[0]), float(ps[1])
-    if len(datasets) >= 2 and hasattr(datasets[0], "ImagePositionPatient") and hasattr(datasets[1], "ImagePositionPatient"):
-        dz = abs(float(datasets[1].ImagePositionPatient[2]) - float(datasets[0].ImagePositionPatient[2]))
-        if dz <= 1e-4:
-            dz = float(getattr(first, "SliceThickness", 1.0))
+    if len(ps) >= 2:
+        dy = max(_safe_float(ps[0], 1.0), 1e-3)
+        dx = max(_safe_float(ps[1], 1.0), 1e-3)
     else:
-        dz = float(getattr(first, "SliceThickness", 1.0))
+        dy, dx = 1.0, 1.0
+    if len(datasets) >= 2 and hasattr(datasets[0], "ImagePositionPatient") and hasattr(datasets[1], "ImagePositionPatient"):
+        z0 = _safe_float(datasets[0].ImagePositionPatient[2], 0.0)
+        z1 = _safe_float(datasets[1].ImagePositionPatient[2], 0.0)
+        dz = abs(z1 - z0)
+        if dz <= 1e-4:
+            dz = max(_safe_float(getattr(first, "SliceThickness", 1.0), 1.0), 1e-3)
+    else:
+        dz = max(_safe_float(getattr(first, "SliceThickness", 1.0), 1.0), 1e-3)
 
     metadata = {
         "study_id": study_id,

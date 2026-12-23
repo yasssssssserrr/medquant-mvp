@@ -221,16 +221,16 @@ def _compute_shape_3d(mask: np.ndarray, spacing_mm: tuple[float, float, float]) 
     coords_vox = np.argwhere(mask).astype(np.float64)
     coords_mm = coords_vox * np.array([dz, dy, dx], dtype=np.float64)
 
-    # 3D Maximum Feret diameter via ConvexHull vertices
+    # 3D Maximum Feret diameter via ConvexHull vertices (with coplanar/fallback support)
     max_3d_diam = eq_diam_mm
     if len(coords_mm) >= 4:
         try:
-            hull = ConvexHull(coords_mm)
+            hull = ConvexHull(coords_mm, qhull_options="QJ")
             verts = coords_mm[hull.vertices]
             max_3d_diam = float(distance.pdist(verts).max())
         except Exception:
-            if len(coords_mm) <= 500:
-                max_3d_diam = float(distance.pdist(coords_mm).max())
+            pts = coords_mm if len(coords_mm) <= 500 else coords_mm[np.linspace(0, len(coords_mm) - 1, 500, dtype=int)]
+            max_3d_diam = float(distance.pdist(pts).max())
 
     # RECIST 1.1 Longest Axial Diameter (maximum 2D Euclidean diameter across all axial slices)
     recist_mm = 0.0
@@ -243,10 +243,11 @@ def _compute_shape_3d(mask: np.ndarray, spacing_mm: tuple[float, float, float]) 
         pts_mm = pts * np.array([dy, dx], dtype=np.float64)
         if len(pts_mm) >= 4:
             try:
-                hull2 = ConvexHull(pts_mm)
+                hull2 = ConvexHull(pts_mm, qhull_options="QJ")
                 d = float(distance.pdist(pts_mm[hull2.vertices]).max())
             except Exception:
-                d = float(distance.pdist(pts_mm).max())
+                sub = pts_mm if len(pts_mm) <= 500 else pts_mm[np.linspace(0, len(pts_mm) - 1, 500, dtype=int)]
+                d = float(distance.pdist(sub).max())
         else:
             d = float(distance.pdist(pts_mm).max())
         if d > recist_mm:

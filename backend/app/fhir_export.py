@@ -23,6 +23,9 @@ def build_fhir_r4_bundle(
     gl = radiomics["glcm_3d"]
     risk = radiomics["risk_assessment"]
 
+    raw_date = str(study_meta.get("study_date", ""))[:4]
+    study_year = raw_date if raw_date.isdigit() and len(raw_date) == 4 else "1900"
+
     imaging_study = {
         "resourceType": "ImagingStudy",
         "id": imaging_study_id,
@@ -34,7 +37,7 @@ def build_fhir_r4_bundle(
             }
         ],
         "subject": {"reference": patient_ref, "display": study_meta["patient_id"]},
-        "started": f"{study_meta.get('study_date', '19000101')[:4]}-01-01",
+        "started": f"{study_year}-01-01",
         "numberOfSeries": 1,
         "numberOfInstances": study_meta.get("slice_count", 0),
         "description": study_meta.get("study_description", "Quantitative CT Study"),

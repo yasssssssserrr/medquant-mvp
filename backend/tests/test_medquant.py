@@ -124,4 +124,42 @@ def test_dicom_upload_endpoint(tmp_path: Path) -> None:
     files = [("files", (p.name, p.read_bytes(), "application/dicom")) for p in paths[:4]]
     resp = client.post("/api/studies/upload", files=files)
     assert resp.status_code == 200
+    sid = resp.json()["study_id"]
     assert resp.json()["metadata"]["slice_count"] == 4
+
+    # Corrupt / non-DICOM upload should return 400 cleanly, not 500
+    bad = client.post("/api/studies/upload", files=[("files", ("bad.zip", b"not-a-zip", "application/zip"))])
+    assert bad.status_code == 400
+
+    bad2 = client.post("/api/studies/upload", files=[("files", ("junk.dcm", b"not-dicom", "application/dicom"))])
+    assert bad2.status_code == 400
+
+    # Clear mask should also clear latest_analysis
+    seg = client.post(f"/api/studies/{sid}/segment", json={"z": 2, "y": 64, "x": 64})
+    assert seg.status_code == 200
+    assert client.delete(f"/api/studies/{sid}/mask").status_code == 200
+    st = client.get(f"/api/studies/{sid}").json()
+    assert st["has_mask"] is False
+    assert st["latest_analysis"] is None
+    assert client.get(f"/api/studies/{sid}/fhir").status_code == 404
+
+
+def test_coplanar_lesion_and_malformed_fhir_date() -> None:
+    from app.fhir_export import build_fhir_r4_bundle
+
+    # Flat 1-slice disk of > 50 voxels (coplanar in 3D, previously triggered QhullError fallback bug)
+    mask = np.zeros((10, 30, 30), dtype=bool)
+    y, x = np.ogrid[:30, :30]
+    mask[5] = ((y - 15) ** 2 + (x - 15) ** 2) <= 5.0**2
+    vol = np.where(mask, 40.0, -800.0).astype(np.float32)
+
+    rad = extract_radiomics(vol, mask, (2.0, 1.0, 1.0))
+    assert rad["shape_3d"]["max_3d_diameter_mm"] >= 9.5
+
+    bundle = build_fhir_r4_bundle(
+        {"study_id": "s1", "patient_id": "SUBJ-1", "study_date": "UNK"},
+        {"seed_zyx": [5, 15, 15]},
+        rad,
+    )
+    img_study = bundle["entry"][0]["resource"]
+    assert img_study["started"] == "1900-01-01"

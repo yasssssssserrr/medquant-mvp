@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -21,7 +22,7 @@ class MedQuantStore:
         return conn
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS studies (
@@ -51,7 +52,7 @@ class MedQuantStore:
         default_seeds: list[dict[str, Any]],
     ) -> None:
         now = datetime.now(timezone.utc).isoformat()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO studies (study_id, created_at, metadata_json, deid_audit_json, default_seeds_json)
@@ -75,7 +76,7 @@ class MedQuantStore:
         fhir_bundle: dict[str, Any],
     ) -> None:
         now = datetime.now(timezone.utc).isoformat()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO analyses
@@ -93,7 +94,7 @@ class MedQuantStore:
             )
 
     def list_analyses(self, study_id: str) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT * FROM analyses WHERE study_id = ? ORDER BY created_at DESC LIMIT 20",
                 (study_id,),
