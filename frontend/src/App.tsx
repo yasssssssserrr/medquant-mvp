@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
+  Check,
+  Copy,
   Crosshair,
   Download,
   FileCode2,
   Layers,
+  Loader2,
   Ruler,
   ShieldCheck,
   Sparkles,
@@ -99,6 +102,7 @@ export function App() {
   const [probe, setProbe] = useState<HuProbe | null>(null);
   const [ruler, setRuler] = useState<RulerState>({ plane: "axial", p1: null, p2: null, distMm: null });
   const [rightTab, setRightTab] = useState<"radiomics" | "fhir" | "audit">("radiomics");
+  const [copiedFhir, setCopiedFhir] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const probeTimerRef = useRef<number | null>(null);
@@ -110,6 +114,37 @@ export function App() {
       if (probeTimerRef.current) window.clearTimeout(probeTimerRef.current);
     };
   }, [study?.study_id]);
+
+  // Radiologist keyboard shortcuts (ArrowUp/Down for axial slices, 1-4 W/L presets, M mask, S/R tool)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if (!study) return;
+      const nz = study.metadata.shape[0];
+      if (e.key === "ArrowUp" || e.key === "k") {
+        e.preventDefault();
+        setSlices((prev) => ({ ...prev, axial: Math.min(prev.axial + 1, nz - 1) }));
+      } else if (e.key === "ArrowDown" || e.key === "j") {
+        e.preventDefault();
+        setSlices((prev) => ({ ...prev, axial: Math.max(prev.axial - 1, 0) }));
+      } else if (e.key === "m" || e.key === "M") {
+        setShowMask((v) => !v);
+      } else if (e.key === "s" || e.key === "S") {
+        setTool("seed");
+      } else if (e.key === "r" || e.key === "R") {
+        setTool("ruler");
+      } else if (["1", "2", "3", "4"].includes(e.key)) {
+        const preset = Object.values(PRESETS)[Number(e.key) - 1];
+        if (preset) {
+          setWinWidth(preset.w);
+          setWinLevel(preset.l);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [study]);
 
   const initStudyState = useCallback((data: StudyResponse) => {
     setStudy(data);
@@ -246,6 +281,17 @@ export function App() {
     a.download = `medquant-fhir-r4-${analysis.study_id}.json`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const copyFhir = async () => {
+    if (!analysis) return;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(analysis.fhir_bundle, null, 2));
+      setCopiedFhir(true);
+      window.setTimeout(() => setCopiedFhir(false), 1800);
+    } catch {
+      // clipboard blocked in non-HTTPS context
+    }
   };
 
   const mapPointerToVoxel = (
@@ -405,6 +451,7 @@ export function App() {
         <div className="viewport-footer">
           <input
             type="range"
+            aria-label={`${title} slice slider`}
             min={0}
             max={maxIdx}
             value={idx}
@@ -560,16 +607,19 @@ export function App() {
           <div className="card">
             <div className="card-title">
               <span>Interactive Tools</span>
+              {segmenting && <Loader2 size={13} className="spin" color="#22d3ee" aria-label="Segmenting" />}
             </div>
             <div className="preset-grid">
               <button
                 className={`btn ${tool === "seed" ? "btn-active" : ""}`}
+                aria-pressed={tool === "seed"}
                 onClick={() => setTool("seed")}
               >
                 <Crosshair size={13} /> 3D Seed ROI
               </button>
               <button
                 className={`btn ${tool === "ruler" ? "btn-active" : ""}`}
+                aria-pressed={tool === "ruler"}
                 onClick={() => setTool("ruler")}
               >
                 <Ruler size={13} /> Ruler (mm)
@@ -646,7 +696,11 @@ export function App() {
 
         {/* CENTER STAGE: Synchronized 3-Plane MPR Viewports */}
         <main className="mpr-stage">
-          {error && <div className="error-banner">{error}</div>}
+          {error && (
+            <div className="error-banner" role="alert" aria-live="polite">
+              {error}
+            </div>
+          )}
           <div className="mpr-hud">
             <span>
               Mode:{" "}
@@ -670,11 +724,23 @@ export function App() {
           </div>
 
           {study ? (
-            <div className="mpr-grid">
-              {renderViewport("axial", "AXIAL (Z)", true)}
-              {renderViewport("coronal", "CORONAL (Y)")}
-              {renderViewport("sagittal", "SAGITTAL (X)")}
-            </div>
+            <>
+              <div className="mpr-grid">
+                {renderViewport("axial", "AXIAL (Z)", true)}
+                {renderViewport("coronal", "CORONAL (Y)")}
+                {renderViewport("sagittal", "SAGITTAL (X)")}
+              </div>
+              <div className="shortcut-strip" aria-label="Keyboard shortcuts">
+                <span>
+                  <span className="kbd">↑</span>
+                  <span className="kbd">↓</span> Axial Slice · <span className="kbd">1-4</span> W/L Presets
+                </span>
+                <span>
+                  <span className="kbd">S</span> Seed · <span className="kbd">R</span> Ruler ·{" "}
+                  <span className="kbd">M</span> Toggle Mask
+                </span>
+              </div>
+            </>
           ) : (
             <div className="empty-state">
               <Activity size={36} color="#22d3ee" />
@@ -685,20 +751,26 @@ export function App() {
 
         {/* RIGHT INSPECTOR: IBSI Radiomics, HL7 FHIR R4 Bundle, HIPAA Audit */}
         <aside className="inspector">
-          <div className="tabs">
+          <div className="tabs" role="tablist" aria-label="Inspector sections">
             <button
+              role="tab"
+              aria-selected={rightTab === "radiomics"}
               className={`tab-btn ${rightTab === "radiomics" ? "active" : ""}`}
               onClick={() => setRightTab("radiomics")}
             >
               IBSI Radiomics
             </button>
             <button
+              role="tab"
+              aria-selected={rightTab === "fhir"}
               className={`tab-btn ${rightTab === "fhir" ? "active" : ""}`}
               onClick={() => setRightTab("fhir")}
             >
               HL7 FHIR R4
             </button>
             <button
+              role="tab"
+              aria-selected={rightTab === "audit"}
               className={`tab-btn ${rightTab === "audit" ? "active" : ""}`}
               onClick={() => setRightTab("audit")}
             >
@@ -869,9 +941,15 @@ export function App() {
                     <FileCode2 size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
                     HL7 FHIR R4 Bundle
                   </span>
-                  <button className="btn btn-primary" onClick={downloadFhir}>
-                    <Download size={12} /> Export JSON
-                  </button>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button className="btn" onClick={() => void copyFhir()} aria-label="Copy FHIR JSON">
+                      {copiedFhir ? <Check size={12} color="#4ade80" /> : <Copy size={12} />}
+                      {copiedFhir ? "Copied" : "Copy"}
+                    </button>
+                    <button className="btn btn-primary" onClick={downloadFhir}>
+                      <Download size={12} /> Export
+                    </button>
+                  </div>
                 </div>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 8 }}>
                   <span className="badge badge-cyan">ImagingStudy</span>
