@@ -89,9 +89,8 @@ def deidentify_dataset(ds: pydicom.Dataset) -> list[dict[str, str]]:
 
     raw_pid = str(getattr(ds, "PatientID", "UNKNOWN"))
     anon_pid = f"SUBJ-{_pseudo_hash(raw_pid)}"
-    if hasattr(ds, "PatientID"):
-        ds.PatientID = anon_pid
-        audit.append({"tag": "(0010,0020)", "keyword": "PatientID", "action": f"pseudonymized -> {anon_pid}"})
+    ds.PatientID = anon_pid
+    audit.append({"tag": "(0010,0020)", "keyword": "PatientID", "action": f"pseudonymized -> {anon_pid}"})
 
     if hasattr(ds, "PatientName"):
         ds.PatientName = f"ANON^{anon_pid}"
@@ -519,18 +518,30 @@ def extract_mpr_slice(
     volume_hu: np.ndarray,
     plane: str,
     index: int,
+    mip_slab: int = 1,
 ) -> tuple[np.ndarray, int]:
-    """Return 2D HU slice for axial/coronal/sagittal plane and clamped index."""
+    """Return 2D HU slice (or sliding-slab Maximum Intensity Projection when mip_slab > 1) and clamped index."""
     nz, ny, nx = volume_hu.shape
+    slab = max(1, int(mip_slab))
+    half = slab // 2
     if plane == "axial":
         idx = int(np.clip(index, 0, nz - 1))
-        return volume_hu[idx, :, :], idx
+        if slab == 1:
+            return volume_hu[idx, :, :], idx
+        lo, hi = max(0, idx - half), min(nz, idx + half + 1)
+        return np.max(volume_hu[lo:hi, :, :], axis=0), idx
     if plane == "coronal":
         idx = int(np.clip(index, 0, ny - 1))
-        return np.flipud(volume_hu[:, idx, :]), idx
+        if slab == 1:
+            return np.flipud(volume_hu[:, idx, :]), idx
+        lo, hi = max(0, idx - half), min(ny, idx + half + 1)
+        return np.flipud(np.max(volume_hu[:, lo:hi, :], axis=1)), idx
     if plane == "sagittal":
         idx = int(np.clip(index, 0, nx - 1))
-        return np.flipud(volume_hu[:, :, idx]), idx
+        if slab == 1:
+            return np.flipud(volume_hu[:, :, idx]), idx
+        lo, hi = max(0, idx - half), min(nx, idx + half + 1)
+        return np.flipud(np.max(volume_hu[:, :, lo:hi], axis=2)), idx
     raise ValueError(f"Unsupported plane: {plane}")
 
 
@@ -542,9 +553,10 @@ def render_mpr_png(
     window_level: float = -600.0,
     mask_3d: np.ndarray | None = None,
     overlay_alpha: float = 0.35,
+    mip_slab: int = 1,
 ) -> bytes:
-    """Apply CT Window/Level and optional 3D segmentation mask contour/fill overlay, returning PNG bytes."""
-    sl, idx = extract_mpr_slice(volume_hu, plane, index)
+    """Apply CT Window/Level (with optional MIP slab) and 3D segmentation mask contour/fill overlay, returning PNG bytes."""
+    sl, idx = extract_mpr_slice(volume_hu, plane, index, mip_slab=mip_slab)
     w = max(float(window_width), 1.0)
     low = float(window_level) - w / 2.0
     norm = np.clip((sl - low) / w, 0.0, 1.0)

@@ -96,7 +96,7 @@ def _compute_glcm_3d(volume_hu: np.ndarray, mask: np.ndarray, bin_width: float =
     roi_vals = sub_v[sub_m]
     vmin = float(roi_vals.min())
     bins = np.floor((sub_v - vmin) / max(bin_width, 1.0)).astype(np.int32)
-    bins = np.clip(bins, 0, 63)
+    bins = np.clip(bins, 0, 255)
     n_levels = int(bins[sub_m].max()) + 1
 
     if n_levels < 2:

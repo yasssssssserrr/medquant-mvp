@@ -37,6 +37,7 @@ export function sliceImageUrl(
   showMask: boolean,
   overlayAlpha: number,
   maskVersion: number,
+  mipSlab = 1,
 ): string {
   const params = new URLSearchParams({
     plane,
@@ -45,6 +46,7 @@ export function sliceImageUrl(
     window_level: String(windowLevel),
     show_mask: String(showMask),
     overlay_alpha: String(overlayAlpha),
+    mip_slab: String(mipSlab),
     v: String(maskVersion),
   });
   return `${API_BASE}/studies/${encodeURIComponent(studyId)}/slice?${params.toString()}`;
@@ -89,4 +91,10 @@ export async function segmentLesion(
 export async function clearMask(studyId: string): Promise<void> {
   const res = await fetch(`${API_BASE}/studies/${encodeURIComponent(studyId)}/mask`, { method: "DELETE" });
   await jsonOrThrow(res);
+}
+
+export async function listStudyAnalyses(studyId: string): Promise<AnalysisResult[]> {
+  const res = await fetch(`${API_BASE}/studies/${encodeURIComponent(studyId)}/analyses`);
+  const data = await jsonOrThrow<{ study_id: string; analyses: AnalysisResult[] }>(res);
+  return data.analyses;
 }

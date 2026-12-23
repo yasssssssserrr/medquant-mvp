@@ -72,9 +72,9 @@ def test_full_api_workflow_and_fhir_r4_bundle() -> None:
     assert study["metadata"]["modality"] == "CT"
     assert study["metadata"]["slice_count"] == 64
 
-    # 3. Render Axial, Coronal, and Sagittal MPR slices
+    # 3. Render Axial, Coronal, and Sagittal MPR slices (both single-slice and 5-slice MIP)
     for plane in ("axial", "coronal", "sagittal"):
-        img_resp = client.get(f"/api/studies/{sid}/slice?plane={plane}&index=32&window_width=1500&window_level=-600")
+        img_resp = client.get(f"/api/studies/{sid}/slice?plane={plane}&index=32&window_width=1500&window_level=-600&mip_slab=5")
         assert img_resp.status_code == 200
         assert img_resp.headers["content-type"] == "image/png"
         assert img_resp.content[:8] == b"\x89PNG\r\n\x1a\n"
@@ -222,6 +222,13 @@ def test_ps315_private_tags_burned_in_warning_and_env_salt(tmp_path: Path, monke
     keywords = {entry["keyword"] for entry in s1.deid_audit}
     assert "PrivateTags" in keywords
     assert "BurnedInAnnotation" in keywords
+
+    # Missing PatientID tag should still receive a valid SUBJ- pseudonym
+    del ds.PatientID
+    buf2 = io.BytesIO()
+    ds.save_as(buf2, enforce_file_format=True)
+    s3 = load_dicom_blobs([("no_pid.dcm", buf2.getvalue())], study_id="d3")
+    assert s3.metadata["patient_id"].startswith("SUBJ-")
 
 
 def test_upload_zip_bomb_and_segment_validation_errors() -> None:

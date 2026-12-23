@@ -220,6 +220,7 @@ def get_mpr_slice(
     window_level: float = Query(default=-600.0),
     show_mask: bool = Query(default=True),
     overlay_alpha: float = Query(default=0.38, ge=0.0, le=0.9),
+    mip_slab: int = Query(default=1, ge=1, le=25),
 ) -> Response:
     study = _get_study_or_404(study_id)
     mask = MASKS.get(study_id) if show_mask else None
@@ -231,6 +232,7 @@ def get_mpr_slice(
         window_level=window_level,
         mask_3d=mask,
         overlay_alpha=overlay_alpha,
+        mip_slab=mip_slab,
     )
     return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-store"})
 

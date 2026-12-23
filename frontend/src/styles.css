@@ -409,6 +409,21 @@ body,
   pointer-events: none;
 }
 
+.orient-label {
+  position: absolute;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: rgba(148, 163, 184, 0.78);
+  pointer-events: none;
+  user-select: none;
+  text-shadow: 0 1px 2px #000;
+}
+.orient-top { top: 4px; left: 50%; transform: translateX(-50%); }
+.orient-bottom { bottom: 4px; left: 50%; transform: translateX(-50%); }
+.orient-left { left: 6px; top: 50%; transform: translateY(-50%); }
+.orient-right { right: 6px; top: 50%; transform: translateY(-50%); }
+
 .viewport-footer {
   padding: 5px 10px;
   background: rgba(15, 23, 42, 0.94);

@@ -17,6 +17,7 @@ import {
 import {
   clearMask,
   createPhantomStudy,
+  listStudyAnalyses,
   probeHu,
   segmentLesion,
   sliceImageUrl,
@@ -33,10 +34,17 @@ const PRESETS: Record<string, { label: string; w: number; l: number }> = {
 
 interface RulerState {
   plane: Plane;
+  sliceIndex: number;
   p1: { r: number; c: number; xPct: number; yPct: number } | null;
   p2: { r: number; c: number; xPct: number; yPct: number } | null;
   distMm: number | null;
 }
+
+const ORIENTATION_LABELS: Record<Plane, { top: string; bottom: string; left: string; right: string }> = {
+  axial: { top: "A", bottom: "P", left: "R", right: "L" },
+  coronal: { top: "S", bottom: "I", left: "R", right: "L" },
+  sagittal: { top: "S", bottom: "I", left: "A", right: "P" },
+};
 
 function HistogramChart({ bins }: { bins: HistogramBin[] }) {
   if (!bins.length) return null;
@@ -92,15 +100,17 @@ export function App() {
   });
   const [winWidth, setWinWidth] = useState(1500);
   const [winLevel, setWinLevel] = useState(-600);
+  const [mipSlab, setMipSlab] = useState(1);
   const [showMask, setShowMask] = useState(true);
   const [overlayAlpha, setOverlayAlpha] = useState(0.4);
   const [maskVersion, setMaskVersion] = useState(0);
+  const [history, setHistory] = useState<AnalysisResult[]>([]);
 
   const [tool, setTool] = useState<"seed" | "ruler">("seed");
   const [lowerHu, setLowerHu] = useState<string>("");
   const [upperHu, setUpperHu] = useState<string>("");
   const [probe, setProbe] = useState<HuProbe | null>(null);
-  const [ruler, setRuler] = useState<RulerState>({ plane: "axial", p1: null, p2: null, distMm: null });
+  const [ruler, setRuler] = useState<RulerState>({ plane: "axial", sliceIndex: 32, p1: null, p2: null, distMm: null });
   const [rightTab, setRightTab] = useState<"radiomics" | "fhir" | "audit">("radiomics");
   const [copiedFhir, setCopiedFhir] = useState(false);
 
@@ -149,10 +159,12 @@ export function App() {
   const initStudyState = useCallback((data: StudyResponse) => {
     setStudy(data);
     setAnalysis(data.latest_analysis ?? null);
+    setHistory([]);
     setError(null);
     setProbe(null);
-    setRuler({ plane: "axial", p1: null, p2: null, distMm: null });
+    setMipSlab(1);
     const [nz, ny, nx] = data.metadata.shape;
+    setRuler({ plane: "axial", sliceIndex: Math.floor(nz / 2), p1: null, p2: null, distMm: null });
     setSlices({
       axial: Math.floor(nz / 2),
       coronal: Math.floor(ny / 2),
@@ -180,6 +192,7 @@ export function App() {
         });
         setAnalysis(seg);
         setMaskVersion((v) => v + 1);
+        void listStudyAnalyses(data.study_id).then(setHistory).catch(() => {});
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load phantom study");
@@ -246,6 +259,7 @@ export function App() {
       setShowMask(true);
       setMaskVersion((v) => v + 1);
       setSlices({ axial: z, coronal: y, sagittal: x });
+      void listStudyAnalyses(study.study_id).then(setHistory).catch(() => {});
     } catch (err) {
       setError(err instanceof Error ? err.message : "Segmentation failed");
     } finally {
@@ -279,6 +293,31 @@ export function App() {
     const a = document.createElement("a");
     a.href = url;
     a.download = `medquant-fhir-r4-${analysis.study_id}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const exportHistoryCsv = () => {
+    if (!history.length) return;
+    const header = "analysis_id,seed_zyx,recist_mm,volume_ml,mean_hu,sphericity,glcm_contrast,risk_category,risk_score";
+    const lines = history.map((h) =>
+      [
+        h.analysis_id,
+        `"${h.segmentation.seed_zyx.join(",")}"`,
+        h.radiomics.shape_3d.recist_axial_diameter_mm,
+        h.radiomics.shape_3d.volume_ml,
+        h.radiomics.first_order.mean_hu,
+        h.radiomics.shape_3d.sphericity,
+        h.radiomics.glcm_3d.contrast,
+        `"${h.radiomics.risk_assessment.category}"`,
+        h.radiomics.risk_assessment.score_0_to_100,
+      ].join(","),
+    );
+    const blob = new Blob([[header, ...lines].join("\n")], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `medquant-lesions-${study?.study_id ?? "study"}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -329,14 +368,16 @@ export function App() {
       return;
     }
 
-    // Physical calibrated 2-point ruler tool (mm)
+    // Physical calibrated 2-point ruler tool (mm), locked to the active slice
     const [dz, dy, dx] = study.metadata.spacing_mm;
     const rowSpacing = plane === "axial" ? dy : dz;
     const colSpacing = plane === "sagittal" ? dy : dx;
+    const curSlice = slices[plane];
 
-    if (!ruler.p1 || ruler.p2 || ruler.plane !== plane) {
+    if (!ruler.p1 || ruler.p2 || ruler.plane !== plane || ruler.sliceIndex !== curSlice) {
       setRuler({
         plane,
+        sliceIndex: curSlice,
         p1: { r: pt.row, c: pt.col, xPct: pt.xPct, yPct: pt.yPct },
         p2: null,
         distMm: null,
@@ -347,6 +388,7 @@ export function App() {
       const distMm = Math.round(Math.hypot(dr, dc) * 100) / 100;
       setRuler({
         plane,
+        sliceIndex: curSlice,
         p1: ruler.p1,
         p2: { r: pt.row, c: pt.col, xPct: pt.xPct, yPct: pt.yPct },
         distMm,
@@ -406,17 +448,27 @@ export function App() {
       showMask,
       overlayAlpha,
       maskVersion,
+      mipSlab,
     );
+    const orient = ORIENTATION_LABELS[plane];
+    const showRulerOnSlice = ruler.plane === plane && ruler.sliceIndex === idx;
 
     return (
       <div className={`viewport-card ${primary ? "primary" : ""}`} onWheel={(e) => handleWheel(e, plane)}>
         <div className="viewport-header">
-          <span style={{ color: "#22d3ee", fontWeight: 700 }}>{title}</span>
+          <span style={{ color: "#22d3ee", fontWeight: 700 }}>
+            {title}
+            {mipSlab > 1 ? ` · MIP(${mipSlab})` : ""}
+          </span>
           <span>
             Slice {idx + 1} / {maxIdx + 1}
           </span>
         </div>
         <div className="viewport-canvas-wrap">
+          <span className="orient-label orient-top">{orient.top}</span>
+          <span className="orient-label orient-bottom">{orient.bottom}</span>
+          <span className="orient-label orient-left">{orient.left}</span>
+          <span className="orient-label orient-right">{orient.right}</span>
           <div className="viewport-img-box" style={{ "--ar": ar } as React.CSSProperties}>
             <img
               src={url}
@@ -429,10 +481,10 @@ export function App() {
             <svg className="viewport-overlay" viewBox="0 0 100 100" preserveAspectRatio="none">
               <line x1={cxPct} y1={0} x2={cxPct} y2={100} stroke="#22d3ee" strokeOpacity={0.35} strokeWidth={0.4} />
               <line x1={0} y1={cyPct} x2={100} y2={cyPct} stroke="#22d3ee" strokeOpacity={0.35} strokeWidth={0.4} />
-              {ruler.plane === plane && ruler.p1 && (
+              {showRulerOnSlice && ruler.p1 && (
                 <circle cx={ruler.p1.xPct * 100} cy={ruler.p1.yPct * 100} r={1.2} fill="#fbbf24" />
               )}
-              {ruler.plane === plane && ruler.p1 && ruler.p2 && (
+              {showRulerOnSlice && ruler.p1 && ruler.p2 && (
                 <>
                   <line
                     x1={ruler.p1.xPct * 100}
@@ -443,6 +495,19 @@ export function App() {
                     strokeWidth={0.7}
                   />
                   <circle cx={ruler.p2.xPct * 100} cy={ruler.p2.yPct * 100} r={1.2} fill="#fbbf24" />
+                  {ruler.distMm !== null && (
+                    <text
+                      x={((ruler.p1.xPct + ruler.p2.xPct) / 2) * 100}
+                      y={Math.max(((ruler.p1.yPct + ruler.p2.yPct) / 2) * 100 - 2.2, 5)}
+                      fill="#fbbf24"
+                      fontSize={3.6}
+                      fontFamily="monospace"
+                      fontWeight={700}
+                      textAnchor="middle"
+                    >
+                      {ruler.distMm} mm
+                    </text>
+                  )}
                 </>
               )}
             </svg>
@@ -611,6 +676,26 @@ export function App() {
                 onChange={(e) => setWinLevel(Number(e.target.value))}
               />
             </div>
+            <div style={{ marginTop: 8 }}>
+              <div className="card-title" style={{ marginBottom: 6 }}>
+                <span>Projection Mode</span>
+                <span style={{ fontFamily: "var(--font-mono)", color: "#22d3ee" }}>
+                  {mipSlab === 1 ? "Single Slice" : `${mipSlab}-Slice MIP`}
+                </span>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 6 }}>
+                {[1, 5, 11].map((slab) => (
+                  <button
+                    key={slab}
+                    className={`btn ${mipSlab === slab ? "btn-active" : ""}`}
+                    aria-pressed={mipSlab === slab}
+                    onClick={() => setMipSlab(slab)}
+                  >
+                    {slab === 1 ? "Slice" : `MIP ${slab}`}
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
 
           <div className="card">
@@ -680,7 +765,7 @@ export function App() {
             <div className="slider-row" style={{ marginTop: 10 }}>
               <label>
                 <span>Mask Overlay Opacity</span>
-                <span>{Math.round(overlayAlpha * 100)}%</span>
+                <span>{overlayAlpha === 0 ? "Contour only" : `${Math.round(overlayAlpha * 100)}%`}</span>
               </label>
               <input
                 type="range"
@@ -934,6 +1019,41 @@ export function App() {
                     </div>
                   </div>
                 </div>
+
+                {history.length > 0 && (
+                  <div className="card">
+                    <div className="card-title">
+                      <span>Lesion History ({history.length})</span>
+                      <button className="btn" onClick={exportHistoryCsv} style={{ minHeight: 24, padding: "2px 8px" }}>
+                        <Download size={11} /> CSV
+                      </button>
+                    </div>
+                    <table className="audit-table">
+                      <thead>
+                        <tr>
+                          <th>Seed ZYX</th>
+                          <th>RECIST</th>
+                          <th>Vol</th>
+                          <th>HU</th>
+                          <th>Risk</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {history.slice(0, 6).map((h) => (
+                          <tr key={h.analysis_id}>
+                            <td style={{ fontFamily: "var(--font-mono)" }}>{h.segmentation.seed_zyx.join(",")}</td>
+                            <td style={{ fontFamily: "var(--font-mono)" }}>{h.radiomics.shape_3d.recist_axial_diameter_mm}mm</td>
+                            <td style={{ fontFamily: "var(--font-mono)" }}>{h.radiomics.shape_3d.volume_ml}mL</td>
+                            <td style={{ fontFamily: "var(--font-mono)" }}>{h.radiomics.first_order.mean_hu}</td>
+                            <td style={{ fontFamily: "var(--font-mono)", color: "#22d3ee" }}>
+                              {h.radiomics.risk_assessment.score_0_to_100}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </>
             ) : (
               <div className="empty-state">
