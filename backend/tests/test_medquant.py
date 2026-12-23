@@ -134,9 +134,12 @@ def test_dicom_upload_endpoint(tmp_path: Path) -> None:
     bad2 = client.post("/api/studies/upload", files=[("files", ("junk.dcm", b"not-dicom", "application/dicom"))])
     assert bad2.status_code == 400
 
-    # Clear mask should also clear latest_analysis
+    # Clear mask should also clear latest_analysis, while SQLite history remains queryable
     seg = client.post(f"/api/studies/{sid}/segment", json={"z": 2, "y": 64, "x": 64})
     assert seg.status_code == 200
+    hist = client.get(f"/api/studies/{sid}/analyses")
+    assert hist.status_code == 200
+    assert len(hist.json()["analyses"]) >= 1
     assert client.delete(f"/api/studies/{sid}/mask").status_code == 200
     st = client.get(f"/api/studies/{sid}").json()
     assert st["has_mask"] is False

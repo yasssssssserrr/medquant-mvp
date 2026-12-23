@@ -19,6 +19,7 @@ from typing import Any
 
 import numpy as np
 
+from app.dicom_engine import pseudo_uid
 from app.fhir_export import build_fhir_r4_bundle
 from app.radiomics_engine import extract_radiomics, segment_lesion_3d
 from validation.datasets import (
@@ -210,8 +211,8 @@ def validate_synthea_directory(data_dir: Path, max_patients: int = 5) -> list[di
             "study_description": "CT CHEST QUANTITATIVE VALIDATION",
             "series_description": "SYNTHEA FHIR INTEGRATION",
             "study_date": "20260101",
-            "study_instance_uid": f"2.25.{abs(hash(scase.patient_id))}",
-            "series_instance_uid": f"2.25.{abs(hash(scase.patient_id + '-s'))}",
+            "study_instance_uid": pseudo_uid(scase.patient_id),
+            "series_instance_uid": pseudo_uid(f"{scase.patient_id}-series"),
             "slice_count": 64,
         }
         bundle = build_fhir_r4_bundle(study_meta, {"seed_zyx": [32, 58, 42]}, sample_rad)

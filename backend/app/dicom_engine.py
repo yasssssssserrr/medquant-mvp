@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,11 +48,15 @@ class VolumeStudy:
     default_seeds: list[dict[str, Any]]
 
 
-def _pseudo_hash(value: str, salt: str = "medquant-ps315") -> str:
-    return hashlib.sha256(f"{salt}:{value}".encode("utf-8")).hexdigest()[:10].upper()
+MAX_UPLOAD_BYTES = 250 * 1024 * 1024  # 250 MB raw/decompressed upload safety cap
 
 
-def _pseudo_uid(raw_uid: str) -> str:
+def _pseudo_hash(value: str, salt: str | None = None) -> str:
+    effective_salt = salt if salt is not None else os.getenv("MEDQUANT_DEID_SALT", "medquant-ps315-dev")
+    return hashlib.sha256(f"{effective_salt}:{value}".encode("utf-8")).hexdigest()[:10].upper()
+
+
+def pseudo_uid(raw_uid: str) -> str:
     digest = hashlib.sha256(f"uid:{raw_uid}".encode("utf-8")).digest()
     return f"2.25.{int.from_bytes(digest[:16], 'big')}"
 
@@ -83,7 +88,7 @@ def deidentify_dataset(ds: pydicom.Dataset) -> list[dict[str, str]]:
 
     for uid_kw in ("StudyInstanceUID", "SeriesInstanceUID", "SOPInstanceUID"):
         if hasattr(ds, uid_kw):
-            setattr(ds, uid_kw, _pseudo_uid(str(getattr(ds, uid_kw))))
+            setattr(ds, uid_kw, pseudo_uid(str(getattr(ds, uid_kw))))
             audit.append({"tag": str(ds.data_element(uid_kw).tag), "keyword": uid_kw, "action": "remapped deterministically"})
 
     ds.PatientIdentityRemoved = "YES"
@@ -244,8 +249,27 @@ def _safe_float(val: Any, default: float) -> float:
         return default
 
 
-def _read_dcm_blobs(blobs: list[tuple[str, bytes]]) -> list[pydicom.Dataset]:
+def sort_dicom_datasets(datasets: list[pydicom.Dataset]) -> list[pydicom.Dataset]:
+    """Sort CT DICOM slices anatomically by ImagePositionPatient[2] -> SliceLocation -> InstanceNumber."""
+
+    def _slice_sort_key(ds: pydicom.Dataset) -> float:
+        ipp = getattr(ds, "ImagePositionPatient", None)
+        if ipp is not None and len(ipp) >= 3:
+            z_val = _safe_float(ipp[2], float("nan"))
+            if not np.isnan(z_val):
+                return z_val
+        if hasattr(ds, "SliceLocation"):
+            loc = _safe_float(ds.SliceLocation, float("nan"))
+            if not np.isnan(loc):
+                return loc
+        return _safe_float(getattr(ds, "InstanceNumber", 0), 0.0)
+
+    return sorted(datasets, key=_slice_sort_key)
+
+
+def _read_dcm_blobs(blobs: list[tuple[str, bytes]], max_total_bytes: int = MAX_UPLOAD_BYTES) -> list[pydicom.Dataset]:
     datasets: list[pydicom.Dataset] = []
+    total_bytes = 0
     for name, raw in blobs:
         if name.lower().endswith(".zip"):
             try:
@@ -253,15 +277,21 @@ def _read_dcm_blobs(blobs: list[tuple[str, bytes]]) -> list[pydicom.Dataset]:
             except zipfile.BadZipFile as exc:
                 raise ValueError(f"Invalid ZIP archive: {name}") from exc
             with zf:
-                for member in zf.namelist():
-                    if member.endswith("/") or "__MACOSX" in member:
+                for info in zf.infolist():
+                    if info.is_dir() or "__MACOSX" in info.filename:
                         continue
-                    data = zf.read(member)
+                    total_bytes += info.file_size
+                    if total_bytes > max_total_bytes:
+                        raise ValueError(f"Decompressed DICOM archive exceeds {max_total_bytes // (1024 * 1024)} MB limit.")
+                    data = zf.read(info.filename)
                     try:
                         datasets.append(pydicom.dcmread(io.BytesIO(data), force=True))
                     except Exception:
                         continue
         else:
+            total_bytes += len(raw)
+            if total_bytes > max_total_bytes:
+                raise ValueError(f"Uploaded DICOM data exceeds {max_total_bytes // (1024 * 1024)} MB limit.")
             try:
                 datasets.append(pydicom.dcmread(io.BytesIO(raw), force=True))
             except Exception:
@@ -279,19 +309,7 @@ def load_dicom_blobs(
     if not datasets:
         raise ValueError("No valid DICOM slices with PixelData found.")
 
-    def _slice_sort_key(ds: pydicom.Dataset) -> float:
-        ipp = getattr(ds, "ImagePositionPatient", None)
-        if ipp is not None and len(ipp) >= 3:
-            z_val = _safe_float(ipp[2], float("nan"))
-            if not np.isnan(z_val):
-                return z_val
-        if hasattr(ds, "SliceLocation"):
-            loc = _safe_float(ds.SliceLocation, float("nan"))
-            if not np.isnan(loc):
-                return loc
-        return _safe_float(getattr(ds, "InstanceNumber", 0), 0.0)
-
-    datasets.sort(key=_slice_sort_key)
+    datasets = sort_dicom_datasets(datasets)
 
     # Audit log from representative first slice; de-identify all slices
     deid_audit = deidentify_dataset(datasets[0])

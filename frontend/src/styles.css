@@ -45,10 +45,6 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
-.tabular {
-  font-variant-numeric: tabular-nums;
-}
-
 /* Visible keyboard focus ring (WCAG 2.1 AA) */
 :focus-visible {
   outline: 2px solid var(--color-ring);
@@ -80,18 +76,6 @@ body,
   display: flex;
   align-items: center;
   gap: 10px;
-}
-
-.brand-icon {
-  width: 32px;
-  height: 32px;
-  border-radius: var(--radius-md);
-  background: linear-gradient(135deg, #06b6d4, #22c55e);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #041019;
-  box-shadow: 0 0 18px rgba(34, 211, 238, 0.25);
 }
 
 .brand-title {

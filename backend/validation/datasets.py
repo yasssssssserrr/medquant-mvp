@@ -17,7 +17,7 @@ import pydicom
 import SimpleITK as sitk
 from PIL import Image, ImageDraw
 
-from app.dicom_engine import VolumeStudy, load_dicom_blobs
+from app.dicom_engine import VolumeStudy, load_dicom_blobs, sort_dicom_datasets
 
 TCIA_NBIA_BASE = "https://services.cancerimagingarchive.net/nbia-api/services/v1"
 
@@ -61,19 +61,6 @@ def _local_tag(tag: str) -> str:
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag
 
 
-def _sort_ct_datasets(datasets: list[pydicom.Dataset]) -> list[pydicom.Dataset]:
-    def _key(ds: pydicom.Dataset) -> float:
-        ipp = getattr(ds, "ImagePositionPatient", None)
-        if ipp is not None and len(ipp) >= 3:
-            try:
-                return float(ipp[2])
-            except (TypeError, ValueError):
-                pass
-        return float(getattr(ds, "InstanceNumber", 0))
-
-    return sorted(datasets, key=_key)
-
-
 def parse_lidc_xml_masks(
     xml_paths: list[Path],
     sorted_datasets: list[pydicom.Dataset],
@@ -109,7 +96,8 @@ def parse_lidc_xml_masks(
                 continue
 
             nodule_id = ""
-            mask = np.zeros((nz, ny, nx), dtype=bool)
+            inc_mask = np.zeros((nz, ny, nx), dtype=bool)
+            exc_mask = np.zeros((nz, ny, nx), dtype=bool)
             for child in elem:
                 ctag = _local_tag(child.tag)
                 if ctag == "noduleID" and child.text:
@@ -142,7 +130,7 @@ def parse_lidc_xml_masks(
                             if x_val is not None and y_val is not None:
                                 pts.append((x_val, y_val))
 
-                    if not inclusion or len(pts) < min_inclusion_points:
+                    if len(pts) < min_inclusion_points:
                         continue
 
                     z_idx: int | None = uid_to_z.get(roi_uid)
@@ -155,8 +143,13 @@ def parse_lidc_xml_masks(
 
                     canvas = Image.new("L", (nx, ny), 0)
                     ImageDraw.Draw(canvas).polygon(pts, outline=1, fill=1)
-                    mask[z_idx] |= np.asarray(canvas, dtype=bool)
+                    poly_mask = np.asarray(canvas, dtype=bool)
+                    if inclusion:
+                        inc_mask[z_idx] |= poly_mask
+                    else:
+                        exc_mask[z_idx] |= poly_mask
 
+            mask = inc_mask & ~exc_mask
             vox = int(mask.sum())
             if vox > 0:
                 coords = np.argwhere(mask)
@@ -234,7 +227,7 @@ def load_lidc_case(case_dir: Path, case_id: str | None = None) -> LidcCase:
     if not raw_datasets:
         raise ValueError(f"No valid CT DICOM slices found under {case_dir}")
 
-    raw_datasets = _sort_ct_datasets(raw_datasets)
+    raw_datasets = sort_dicom_datasets(raw_datasets)
     cid = case_id or case_dir.name
     study = load_dicom_blobs(blobs, study_id=f"lidc-{cid}")
 
@@ -270,8 +263,16 @@ def download_lidc_subset(out_dir: Path, max_patients: int = 3) -> list[Path]:
 
             zresp = client.get(f"{TCIA_NBIA_BASE}/getImage", params={"SeriesInstanceUID": uid})
             zresp.raise_for_status()
+            case_root = case_dir.resolve()
             with zipfile.ZipFile(io.BytesIO(zresp.content)) as zf:
-                zf.extractall(case_dir)
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    target = (case_root / info.filename).resolve()
+                    if not target.is_relative_to(case_root):
+                        raise ValueError(f"Unsafe path in downloaded archive: {info.filename}")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(zf.read(info.filename))
             downloaded.append(case_dir)
             if len(downloaded) >= cap:
                 break
@@ -387,7 +388,7 @@ def load_nsclc_case(case_dir: Path, case_id: str | None = None) -> NsclcCase:
     if not ct_datasets:
         raise ValueError(f"No CT DICOM slices found under {case_dir}")
 
-    ct_datasets = _sort_ct_datasets(ct_datasets)
+    ct_datasets = sort_dicom_datasets(ct_datasets)
     cid = case_id or case_dir.name
     study = load_dicom_blobs(ct_blobs, study_id=f"nsclc-{cid}")
 

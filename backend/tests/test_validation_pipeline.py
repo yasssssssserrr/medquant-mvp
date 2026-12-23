@@ -240,3 +240,38 @@ def test_synthea_fhir_r4_validation_workflow(tmp_path: Path) -> None:
     assert results[0]["fhir_validation"]["valid"] is True
     assert results[0]["fhir_validation"]["resource_counts"]["Patient"] == 1
     assert results[0]["fhir_validation"]["resource_counts"]["Observation"] == 7
+
+
+def test_lidc_exclusion_cavity_and_three_reader_consensus(tmp_path: Path) -> None:
+    """Verify <inclusion>FALSE</inclusion> subtracts internal cavities and 3-reader >=50% voting drops 1-reader outliers."""
+    from validation.datasets import parse_lidc_xml_masks
+
+    paths, _ = generate_ct_phantom_series(tmp_path / "dcm", seed=5)
+    datasets = [pydicom.dcmread(p) for p in paths]
+    ds0 = datasets[10]
+    uid = str(ds0.SOPInstanceUID)
+
+    def _rect_roi(x0: int, y0: int, x1: int, y1: int, inc: str = "TRUE") -> str:
+        pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        edges = "".join(f"<edgeMap><xCoord>{px}</xCoord><yCoord>{py}</yCoord></edgeMap>" for px, py in pts)
+        return f"<roi><imageSOP_UID>{uid}</imageSOP_UID><inclusion>{inc}</inclusion>{edges}</roi>"
+
+    # R1 & R2 mark [20..40, 20..40] with an inner cavity [28..32, 28..32] (inclusion=FALSE).
+    # R3 marks [20..40, 20..40] PLUS an extra outlier extension [20..50, 20..40] that only 1/3 readers agree on.
+    xml = (
+        '<LidcReadMessage xmlns="http://www.nih.gov">'
+        f"<readingSession><unblindedReadNodule><noduleID>R1</noduleID>{_rect_roi(20, 20, 40, 40)}{_rect_roi(28, 28, 32, 32, 'FALSE')}</unblindedReadNodule></readingSession>"
+        f"<readingSession><unblindedReadNodule><noduleID>R2</noduleID>{_rect_roi(20, 20, 40, 40)}{_rect_roi(28, 28, 32, 32, 'FALSE')}</unblindedReadNodule></readingSession>"
+        f"<readingSession><unblindedReadNodule><noduleID>R3</noduleID>{_rect_roi(20, 20, 50, 40)}</unblindedReadNodule></readingSession>"
+        "</LidcReadMessage>"
+    )
+    xml_path = tmp_path / "consensus.xml"
+    xml_path.write_text(xml, encoding="utf-8")
+
+    nodules = parse_lidc_xml_masks([xml_path], datasets, (64, 128, 128))
+    assert len(nodules) == 1
+    assert nodules[0]["reader_count"] == 3
+    m = nodules[0]["mask"]
+    assert bool(m[10, 22, 22]) is True   # 3/3 readers -> included
+    assert bool(m[10, 30, 30]) is False  # 1/3 readers (R1 & R2 excluded cavity) -> excluded
+    assert bool(m[10, 25, 48]) is False  # 1/3 readers (only R3 outlier) -> excluded by 50% consensus

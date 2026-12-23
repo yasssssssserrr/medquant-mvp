@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from .dicom_engine import (
+    MAX_UPLOAD_BYTES,
     WINDOW_PRESETS,
     VolumeStudy,
     extract_mpr_slice,
@@ -127,16 +128,24 @@ async def upload_dicom_study(files: list[UploadFile] = File(...)) -> dict[str, A
         raise HTTPException(status_code=400, detail="No files uploaded.")
 
     blobs: list[tuple[str, bytes]] = []
+    total_size = 0
     for f in files:
         raw = await f.read()
         if raw:
+            total_size += len(raw)
+            if total_size > MAX_UPLOAD_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Upload exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit.",
+                )
             blobs.append((f.filename or "slice.dcm", raw))
 
     study_id = f"dicom-{uuid.uuid4().hex[:8]}"
     try:
         study = load_dicom_blobs(blobs, study_id=study_id)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        status = 413 if "exceeds" in str(exc) else 400
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
 
     _cache_study(study)
     store.save_study(study_id, study.metadata, study.deid_audit, study.default_seeds)
@@ -264,6 +273,12 @@ def get_fhir_bundle(study_id: str) -> JSONResponse:
         content=analysis["fhir_bundle"],
         media_type="application/fhir+json",
     )
+
+
+@app.get("/api/studies/{study_id}/analyses")
+def list_study_analyses(study_id: str) -> dict[str, Any]:
+    """Return persisted quantitative radiomics analyses for a study from SQLite."""
+    return {"study_id": study_id, "analyses": store.list_analyses(study_id)}
 
 
 @app.delete("/api/studies/{study_id}/mask")
