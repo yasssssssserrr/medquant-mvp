@@ -554,6 +554,11 @@ export function App() {
                   </span>
                 </div>
               </div>
+              {study.metadata.geometry?.warnings && study.metadata.geometry.warnings.length > 0 && (
+                <div className="error-banner" style={{ marginTop: 8, fontSize: 11 }} role="status">
+                  {study.metadata.geometry.warnings.join(" ")}
+                </div>
+              )}
             </div>
           )}
 

@@ -24,18 +24,40 @@ WINDOW_PRESETS: dict[str, tuple[float, float]] = {
     "brain": (80.0, 40.0),
 }
 
-# DICOM PS3.15 Basic Profile / HIPAA Safe Harbor PHI tags
+# DICOM PS3.15 Basic Profile / HIPAA Safe Harbor direct PHI tags
 PHI_CLEAR_TAGS = (
     "PatientBirthDate",
+    "PatientAge",
     "PatientAddress",
+    "OtherPatientIDs",
+    "OtherPatientNames",
+    "IssuerOfPatientID",
+    "PatientTelephoneNumbers",
+    "PatientComments",
     "InstitutionName",
     "InstitutionAddress",
+    "InstitutionalDepartmentName",
+    "StationName",
+    "DeviceSerialNumber",
     "ReferringPhysicianName",
     "PerformingPhysicianName",
+    "PhysiciansOfRecord",
+    "RequestingPhysician",
+    "OperatorsName",
     "AccessionNumber",
-    "OtherPatientIDs",
-    "PatientTelephoneNumbers",
+    "StudyID",
+    "StudyComments",
+    "StudyTime",
+    "SeriesDate",
+    "SeriesTime",
+    "AcquisitionDate",
+    "AcquisitionTime",
+    "ContentDate",
+    "ContentTime",
 )
+
+MAX_UPLOAD_FILES = 1500
+MAX_ZIP_RATIO = 50.0
 
 
 @dataclass
@@ -86,10 +108,19 @@ def deidentify_dataset(ds: pydicom.Dataset) -> list[dict[str, str]]:
         ds.StudyDate = f"{year}0101" if year.isdigit() else "19000101"
         audit.append({"tag": "(0008,0020)", "keyword": "StudyDate", "action": f"generalized to year ({ds.StudyDate})"})
 
-    for uid_kw in ("StudyInstanceUID", "SeriesInstanceUID", "SOPInstanceUID"):
+    for uid_kw in ("StudyInstanceUID", "SeriesInstanceUID", "SOPInstanceUID", "FrameOfReferenceUID"):
         if hasattr(ds, uid_kw):
             setattr(ds, uid_kw, pseudo_uid(str(getattr(ds, uid_kw))))
             audit.append({"tag": str(ds.data_element(uid_kw).tag), "keyword": uid_kw, "action": "remapped deterministically"})
+
+    # DICOM PS3.15 requires stripping vendor private tags (often contain embedded PHI)
+    private_count = sum(1 for elem in ds if elem.tag.is_private)
+    if private_count > 0:
+        ds.remove_private_tags()
+        audit.append({"tag": "(odd,xxxx)", "keyword": "PrivateTags", "action": f"removed {private_count} private tags"})
+
+    if str(getattr(ds, "BurnedInAnnotation", "")).upper() == "YES":
+        audit.append({"tag": "(0028,0301)", "keyword": "BurnedInAnnotation", "action": "WARNING: pixel data may contain burned-in PHI"})
 
     ds.PatientIdentityRemoved = "YES"
     ds.DeidentificationMethod = "DICOM PS3.15 Basic Profile / HIPAA Safe Harbor"
@@ -249,15 +280,40 @@ def _safe_float(val: Any, default: float) -> float:
         return default
 
 
+def _slice_normal_vector(ds: pydicom.Dataset) -> np.ndarray:
+    """Compute unit slice normal vector n = row_dir x col_dir from ImageOrientationPatient."""
+    iop = getattr(ds, "ImageOrientationPatient", None)
+    if iop is not None and len(iop) >= 6:
+        vals = [_safe_float(v, float("nan")) for v in iop[:6]]
+        if not any(np.isnan(vals)):
+            row_dir = np.array(vals[:3], dtype=np.float64)
+            col_dir = np.array(vals[3:6], dtype=np.float64)
+            normal = np.cross(row_dir, col_dir)
+            norm = float(np.linalg.norm(normal))
+            if norm > 1e-6:
+                return normal / norm
+    return np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+
+def _slice_position_along_normal(ds: pydicom.Dataset, normal: np.ndarray) -> float | None:
+    ipp = getattr(ds, "ImagePositionPatient", None)
+    if ipp is not None and len(ipp) >= 3:
+        vals = [_safe_float(v, float("nan")) for v in ipp[:3]]
+        if not any(np.isnan(vals)):
+            return float(np.dot(np.array(vals, dtype=np.float64), normal))
+    return None
+
+
 def sort_dicom_datasets(datasets: list[pydicom.Dataset]) -> list[pydicom.Dataset]:
-    """Sort CT DICOM slices anatomically by ImagePositionPatient[2] -> SliceLocation -> InstanceNumber."""
+    """Sort CT DICOM slices along the true ImageOrientationPatient slice normal -> SliceLocation -> InstanceNumber."""
+    if not datasets:
+        return []
+    normal = _slice_normal_vector(datasets[0])
 
     def _slice_sort_key(ds: pydicom.Dataset) -> float:
-        ipp = getattr(ds, "ImagePositionPatient", None)
-        if ipp is not None and len(ipp) >= 3:
-            z_val = _safe_float(ipp[2], float("nan"))
-            if not np.isnan(z_val):
-                return z_val
+        proj = _slice_position_along_normal(ds, normal)
+        if proj is not None:
+            return proj
         if hasattr(ds, "SliceLocation"):
             loc = _safe_float(ds.SliceLocation, float("nan"))
             if not np.isnan(loc):
@@ -270,16 +326,24 @@ def sort_dicom_datasets(datasets: list[pydicom.Dataset]) -> list[pydicom.Dataset
 def _read_dcm_blobs(blobs: list[tuple[str, bytes]], max_total_bytes: int = MAX_UPLOAD_BYTES) -> list[pydicom.Dataset]:
     datasets: list[pydicom.Dataset] = []
     total_bytes = 0
+    file_count = 0
     for name, raw in blobs:
-        if name.lower().endswith(".zip"):
+        safe_name = Path(name).name
+        if safe_name.lower().endswith(".zip"):
             try:
                 zf = zipfile.ZipFile(io.BytesIO(raw))
             except zipfile.BadZipFile as exc:
-                raise ValueError(f"Invalid ZIP archive: {name}") from exc
+                raise ValueError(f"Invalid ZIP archive: {safe_name}") from exc
             with zf:
                 for info in zf.infolist():
                     if info.is_dir() or "__MACOSX" in info.filename:
                         continue
+                    file_count += 1
+                    if file_count > MAX_UPLOAD_FILES:
+                        raise ValueError(f"Archive exceeds maximum file limit ({MAX_UPLOAD_FILES}).")
+                    if info.file_size > 1024 * 1024 and info.compress_size > 0:
+                        if (info.file_size / info.compress_size) > MAX_ZIP_RATIO:
+                            raise ValueError(f"Suspicious ZIP compression ratio in {Path(info.filename).name}.")
                     total_bytes += info.file_size
                     if total_bytes > max_total_bytes:
                         raise ValueError(f"Decompressed DICOM archive exceeds {max_total_bytes // (1024 * 1024)} MB limit.")
@@ -289,6 +353,9 @@ def _read_dcm_blobs(blobs: list[tuple[str, bytes]], max_total_bytes: int = MAX_U
                     except Exception:
                         continue
         else:
+            file_count += 1
+            if file_count > MAX_UPLOAD_FILES:
+                raise ValueError(f"Upload exceeds maximum file limit ({MAX_UPLOAD_FILES}).")
             total_bytes += len(raw)
             if total_bytes > max_total_bytes:
                 raise ValueError(f"Uploaded DICOM data exceeds {max_total_bytes // (1024 * 1024)} MB limit.")
@@ -304,12 +371,55 @@ def load_dicom_blobs(
     study_id: str,
     default_seeds: list[dict[str, Any]] | None = None,
 ) -> VolumeStudy:
-    """Ingest raw DICOM files (or ZIP), de-identify via PS3.15, sort anatomically, and calibrate to HU."""
+    """Ingest raw DICOM files (or ZIP), select primary series, deduplicate, de-identify, sort along normal, and calibrate to HU."""
     datasets = _read_dcm_blobs(blobs)
     if not datasets:
         raise ValueError("No valid DICOM slices with PixelData found.")
 
-    datasets = sort_dicom_datasets(datasets)
+    geometry_warnings: list[str] = []
+
+    # If upload contains multiple series (e.g., scout/localizer + primary CT), select the largest series
+    by_series: dict[str, list[pydicom.Dataset]] = {}
+    for ds in datasets:
+        suid = str(getattr(ds, "SeriesInstanceUID", "default"))
+        by_series.setdefault(suid, []).append(ds)
+    if len(by_series) > 1:
+        primary_uid, datasets = max(by_series.items(), key=lambda kv: len(kv[1]))
+        geometry_warnings.append(
+            f"Multiple DICOM series detected ({len(by_series)}); selected largest series ({len(datasets)} slices)."
+        )
+
+    # Deduplicate identical SOPInstanceUIDs before sorting
+    seen_sops: set[str] = set()
+    unique_datasets: list[pydicom.Dataset] = []
+    for ds in datasets:
+        sop = str(getattr(ds, "SOPInstanceUID", "")).strip()
+        if sop and sop in seen_sops:
+            continue
+        if sop:
+            seen_sops.add(sop)
+        unique_datasets.append(ds)
+    if len(unique_datasets) < len(datasets):
+        geometry_warnings.append(f"Removed {len(datasets) - len(unique_datasets)} duplicate SOPInstanceUID slices.")
+    datasets = sort_dicom_datasets(unique_datasets)
+
+    # Compute slice normal & deduplicate co-located slices along normal
+    normal = _slice_normal_vector(datasets[0])
+    positions = [_slice_position_along_normal(ds, normal) for ds in datasets]
+    if all(p is not None for p in positions) and len(datasets) >= 2:
+        deduped: list[pydicom.Dataset] = [datasets[0]]
+        dedup_pos: list[float] = [float(positions[0])]  # type: ignore[arg-type]
+        for ds, pos in zip(datasets[1:], positions[1:]):
+            p_val = float(pos)  # type: ignore[arg-type]
+            if abs(p_val - dedup_pos[-1]) >= 1e-3:
+                deduped.append(ds)
+                dedup_pos.append(p_val)
+        if len(deduped) < len(datasets):
+            geometry_warnings.append(f"Removed {len(datasets) - len(deduped)} co-located slices.")
+        datasets = deduped
+        pos_arr = np.asarray(dedup_pos, dtype=np.float64)
+    else:
+        pos_arr = np.array([], dtype=np.float64)
 
     # Audit log from representative first slice; de-identify all slices
     deid_audit = deidentify_dataset(datasets[0])
@@ -323,10 +433,14 @@ def load_dicom_blobs(
         arr = ds.pixel_array.astype(np.float32)
         if arr.ndim != 2:
             raise ValueError(f"Only 2D single-frame grayscale DICOM slices are supported (got {arr.ndim}D).")
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("DICOM pixel data contains NaN or Inf values.")
         if expected_shape is None:
             expected_shape = arr.shape
         elif arr.shape != expected_shape:
             raise ValueError(f"Mismatched slice dimensions in series: expected {expected_shape}, got {arr.shape}.")
+        if str(getattr(ds, "PhotometricInterpretation", "MONOCHROME2")).upper() == "MONOCHROME1":
+            arr = float(arr.max()) - arr
         slope = _safe_float(getattr(ds, "RescaleSlope", 1.0), 1.0)
         intercept = _safe_float(getattr(ds, "RescaleIntercept", 0.0), 0.0)
         slices.append(arr * slope + intercept)
@@ -339,14 +453,32 @@ def load_dicom_blobs(
         dx = max(_safe_float(ps[1], 1.0), 1e-3)
     else:
         dy, dx = 1.0, 1.0
-    if len(datasets) >= 2 and hasattr(datasets[0], "ImagePositionPatient") and hasattr(datasets[1], "ImagePositionPatient"):
-        z0 = _safe_float(datasets[0].ImagePositionPatient[2], 0.0)
-        z1 = _safe_float(datasets[1].ImagePositionPatient[2], 0.0)
-        dz = abs(z1 - z0)
-        if dz <= 1e-4:
-            dz = max(_safe_float(getattr(first, "SliceThickness", 1.0), 1.0), 1e-3)
+
+    uniform_spacing = True
+    spacing_std_mm = 0.0
+    if len(pos_arr) >= 2:
+        diffs = np.abs(np.diff(pos_arr))
+        med_dz = float(np.median(diffs))
+        dz = med_dz if med_dz > 1e-4 else max(_safe_float(getattr(first, "SliceThickness", 1.0), 1.0), 1e-3)
+        spacing_std_mm = float(np.std(diffs))
+        if np.any(np.abs(diffs - dz) > max(0.15 * dz, 0.05)):
+            uniform_spacing = False
+            geometry_warnings.append(
+                f"Non-uniform slice spacing detected (median {dz:.2f} mm, min {diffs.min():.2f} mm, max {diffs.max():.2f} mm)."
+            )
     else:
         dz = max(_safe_float(getattr(first, "SliceThickness", 1.0), 1.0), 1e-3)
+
+    gantry_tilt = _safe_float(getattr(first, "GantryDetectorTilt", 0.0), 0.0)
+    if abs(gantry_tilt) > 0.5:
+        geometry_warnings.append(f"Gantry tilt of {gantry_tilt:.1f} deg detected; oblique shear correction not applied.")
+
+    ipp0 = getattr(first, "ImagePositionPatient", None)
+    origin_mm = (
+        [round(_safe_float(v, 0.0), 3) for v in ipp0[:3]]
+        if ipp0 is not None and len(ipp0) >= 3
+        else [0.0, 0.0, 0.0]
+    )
 
     metadata = {
         "study_id": study_id,
@@ -363,6 +495,14 @@ def load_dicom_blobs(
         "spacing_mm": [round(dz, 4), round(dy, 4), round(dx, 4)],
         "hu_range": [round(float(volume_hu.min()), 1), round(float(volume_hu.max()), 1)],
         "slice_count": int(volume_hu.shape[0]),
+        "geometry": {
+            "origin_mm": origin_mm,
+            "slice_normal": [round(float(v), 4) for v in normal],
+            "uniform_spacing": uniform_spacing,
+            "slice_spacing_std_mm": round(spacing_std_mm, 4),
+            "gantry_tilt_deg": round(gantry_tilt, 2),
+            "warnings": geometry_warnings,
+        },
     }
 
     return VolumeStudy(

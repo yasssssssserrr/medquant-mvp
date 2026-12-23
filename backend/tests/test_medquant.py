@@ -166,3 +166,80 @@ def test_coplanar_lesion_and_malformed_fhir_date() -> None:
     )
     img_study = bundle["entry"][0]["resource"]
     assert img_study["started"] == "1900-01-01"
+
+
+def test_dicom_geometry_normal_sort_dedup_multiseries_and_gaps(tmp_path: Path) -> None:
+    import io
+    import pydicom
+    from pydicom.uid import generate_uid
+
+    paths, _ = generate_ct_phantom_series(tmp_path / "geom", seed=21)
+    # Take 5 slices with a missing slice gap (indices 0, 1, 2, 4, 5 -> diffs 2, 2, 4, 2 -> median 2.0, non-uniform)
+    # Plus a duplicate of slice 0, plus a 1-slice scout from a different SeriesInstanceUID with different shape
+    picked = [paths[5], paths[2], paths[0], paths[0], paths[4], paths[1]]  # scrambled + duplicate
+    blobs = [(f"s{i}.dcm", p.read_bytes()) for i, p in enumerate(picked)]
+
+    # Add a 1-slice scout with different SeriesInstanceUID and 64x64 shape
+    scout = pydicom.dcmread(paths[0])
+    scout.SeriesInstanceUID = generate_uid()
+    scout.SOPInstanceUID = generate_uid()
+    scout.Rows = 64
+    scout.Columns = 64
+    scout.PixelData = np.zeros((64, 64), dtype=np.int16).tobytes()
+    sbuf = io.BytesIO()
+    scout.save_as(sbuf, enforce_file_format=True)
+    blobs.append(("scout.dcm", sbuf.getvalue()))
+
+    study = load_dicom_blobs(blobs, study_id="geom-test")
+    assert study.volume_hu.shape == (5, 128, 128)  # 6 - 1 duplicate = 5, scout skipped
+    assert study.spacing_mm[0] == 2.0  # median dz preserved despite 4mm gap
+    geom = study.metadata["geometry"]
+    assert geom["slice_normal"] == [0.0, 0.0, 1.0]
+    assert geom["uniform_spacing"] is False
+    assert any("Multiple DICOM series" in w for w in geom["warnings"])
+    assert any("duplicate SOPInstanceUID" in w for w in geom["warnings"])
+    assert any("Non-uniform slice spacing" in w for w in geom["warnings"])
+
+
+def test_ps315_private_tags_burned_in_warning_and_env_salt(tmp_path: Path, monkeypatch) -> None:
+    import io
+    import pydicom
+
+    paths, _ = generate_ct_phantom_series(tmp_path / "deid", seed=3)
+    ds = pydicom.dcmread(paths[0])
+    ds.add_new((0x0019, 0x1010), "LO", "VENDOR_SECRET_PHI")
+    ds.BurnedInAnnotation = "YES"
+    buf = io.BytesIO()
+    ds.save_as(buf, enforce_file_format=True)
+    raw = buf.getvalue()
+
+    monkeypatch.setenv("MEDQUANT_DEID_SALT", "salt-alpha")
+    s1 = load_dicom_blobs([("a.dcm", raw)], study_id="d1")
+    monkeypatch.setenv("MEDQUANT_DEID_SALT", "salt-beta")
+    s2 = load_dicom_blobs([("a.dcm", raw)], study_id="d2")
+
+    assert s1.metadata["patient_id"] != s2.metadata["patient_id"]
+    keywords = {entry["keyword"] for entry in s1.deid_audit}
+    assert "PrivateTags" in keywords
+    assert "BurnedInAnnotation" in keywords
+
+
+def test_upload_zip_bomb_and_segment_validation_errors() -> None:
+    import io
+    import zipfile
+
+    # Construct a tiny ZIP containing a 2 MB all-zero entry (compression ratio >> 50x)
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("bomb.dcm", b"\x00" * (2 * 1024 * 1024))
+    resp = client.post("/api/studies/upload", files=[("files", ("bomb.zip", zbuf.getvalue(), "application/zip"))])
+    assert resp.status_code == 413
+
+    # Out-of-bounds seed & inverted HU bounds must return 422 cleanly
+    st = client.post("/api/studies/phantom?seed=42").json()
+    sid = st["study_id"]
+    assert client.post(f"/api/studies/{sid}/segment", json={"z": 999, "y": 50, "x": 50}).status_code == 422
+    assert (
+        client.post(f"/api/studies/{sid}/segment", json={"z": 32, "y": 58, "x": 42, "lower_hu": 200, "upper_hu": 50}).status_code
+        == 422
+    )

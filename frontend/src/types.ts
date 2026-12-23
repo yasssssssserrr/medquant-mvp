@@ -30,6 +30,14 @@ export interface StudyMetadata {
   spacing_mm: [number, number, number]; // [dz, dy, dx]
   hu_range: [number, number];
   slice_count: number;
+  geometry?: {
+    origin_mm: [number, number, number];
+    slice_normal: [number, number, number];
+    uniform_spacing: boolean;
+    slice_spacing_std_mm: number;
+    gantry_tilt_deg: number;
+    warnings: string[];
+  };
 }
 
 export interface StudyResponse {

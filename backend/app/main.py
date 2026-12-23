@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from .dicom_engine import (
     MAX_UPLOAD_BYTES,
+    MAX_UPLOAD_FILES,
     WINDOW_PRESETS,
     VolumeStudy,
     extract_mpr_slice,
@@ -28,11 +30,22 @@ from .storage import MedQuantStore
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 store = MedQuantStore(DATA_DIR / "medquant.db")
 
+logger = logging.getLogger("medquant")
+
 app = FastAPI(
     title="MedQuant API",
     description="Quantitative Medical Imaging (DICOM MPR, 3D Segmentation, IBSI Radiomics, HL7 FHIR R4)",
     version="1.0.0",
 )
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+    logger.exception("Unhandled server error: %s", exc)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error. Check server logs for details.", "error_type": type(exc).__name__},
+    )
 
 app.add_middleware(
     CORSMiddleware,
@@ -67,6 +80,12 @@ class SegmentRequest(BaseModel):
     lower_hu: float | None = None
     upper_hu: float | None = None
     max_radius_mm: float = Field(default=35.0, ge=5.0, le=100.0)
+
+    @model_validator(mode="after")
+    def _validate_hu_bounds(self) -> "SegmentRequest":
+        if self.lower_hu is not None and self.upper_hu is not None and self.lower_hu > self.upper_hu:
+            raise ValueError("lower_hu must be less than or equal to upper_hu.")
+        return self
 
 
 def _get_study_or_404(study_id: str) -> VolumeStudy:
@@ -126,26 +145,36 @@ async def upload_dicom_study(files: list[UploadFile] = File(...)) -> dict[str, A
     """Upload one or more DICOM (.dcm) files or a .zip archive of a DICOM series."""
     if not files:
         raise HTTPException(status_code=400, detail="No files uploaded.")
+    if len(files) > MAX_UPLOAD_FILES:
+        raise HTTPException(status_code=413, detail=f"Too many files (max {MAX_UPLOAD_FILES}).")
 
     blobs: list[tuple[str, bytes]] = []
     total_size = 0
+    chunk_size = 1024 * 1024  # 1 MB streaming chunks to prevent OOM before cap check
     for f in files:
-        raw = await f.read()
-        if raw:
-            total_size += len(raw)
+        buf = bytearray()
+        while True:
+            chunk = await f.read(chunk_size)
+            if not chunk:
+                break
+            total_size += len(chunk)
             if total_size > MAX_UPLOAD_BYTES:
                 raise HTTPException(
                     status_code=413,
                     detail=f"Upload exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit.",
                 )
-            blobs.append((f.filename or "slice.dcm", raw))
+            buf.extend(chunk)
+        if buf:
+            safe_name = Path(f.filename or "slice.dcm").name
+            blobs.append((safe_name, bytes(buf)))
 
     study_id = f"dicom-{uuid.uuid4().hex[:8]}"
     try:
         study = load_dicom_blobs(blobs, study_id=study_id)
     except ValueError as exc:
-        status = 413 if "exceeds" in str(exc) else 400
-        raise HTTPException(status_code=status, detail=str(exc)) from exc
+        msg = str(exc)
+        status = 413 if ("exceeds" in msg or "compression ratio" in msg) else 400
+        raise HTTPException(status_code=status, detail=msg) from exc
 
     _cache_study(study)
     store.save_study(study_id, study.metadata, study.deid_audit, study.default_seeds)
@@ -232,6 +261,12 @@ def probe_hu(
 def run_segmentation_and_radiomics(study_id: str, req: SegmentRequest) -> dict[str, Any]:
     """Run 3D seeded region growing, extract IBSI radiomics, build HL7 FHIR R4 Bundle, and persist."""
     study = _get_study_or_404(study_id)
+    nz, ny, nx = study.volume_hu.shape
+    if not (0 <= req.z < nz and 0 <= req.y < ny and 0 <= req.x < nx):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Seed ({req.z}, {req.y}, {req.x}) is out of volume bounds ({nz}, {ny}, {nx}).",
+        )
     mask, seg_info = segment_lesion_3d(
         study.volume_hu,
         study.spacing_mm,
