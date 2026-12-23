@@ -162,6 +162,9 @@ cd frontend
 npm run build
 ```
 
+### Real-World Dataset Validation (LIDC-IDRI, LUNA16, NSCLC-Radiomics, Synthea)
+MedQuant includes a separate real-world validation pipeline (`backend/validation/`) with quantitative metrics (Dice, IoU, volume error, 3D localization error, radiomics reference comparison, DICOM ingestion checks, and HL7 FHIR R4 schema validation) and JSON/CSV benchmark reporting. See **[docs/VALIDATION.md](docs/VALIDATION.md)** for dataset acquisition, licensing, preprocessing assumptions, and CLI commands.
+
 ---
 
 ## Disclaimer
