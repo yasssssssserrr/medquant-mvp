@@ -166,9 +166,50 @@ def parse_lidc_xml_masks(
                         "mask": mask,
                         "centroid_zyx": [round(float(c), 2) for c in coords.mean(axis=0)],
                         "voxel_count": vox,
+                        "reader_count": 1,
                     }
                 )
-    return nodules
+    return _cluster_lidc_consensus(nodules)
+
+
+def _cluster_lidc_consensus(raw_nodules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Cluster overlapping multi-reader LIDC-IDRI annotations into 50% consensus masks."""
+    if len(raw_nodules) <= 1:
+        return raw_nodules
+
+    groups: list[list[dict[str, Any]]] = []
+    for nod in raw_nodules:
+        placed = False
+        for grp in groups:
+            if any(np.any(nod["mask"] & existing["mask"]) for existing in grp):
+                grp.append(nod)
+                placed = True
+                break
+        if not placed:
+            groups.append([nod])
+
+    consensus: list[dict[str, Any]] = []
+    for idx, grp in enumerate(groups):
+        n_readers = len(grp)
+        if n_readers == 1:
+            consensus.append(grp[0])
+            continue
+        vote_sum = np.sum([g["mask"].astype(np.uint8) for g in grp], axis=0)
+        threshold = int(np.ceil(n_readers / 2.0))  # >= 50% radiologist agreement
+        c_mask = vote_sum >= threshold
+        if not np.any(c_mask):
+            c_mask = vote_sum >= 1
+        coords = np.argwhere(c_mask)
+        consensus.append(
+            {
+                "nodule_id": f"consensus-{idx + 1} ({n_readers} readers)",
+                "mask": c_mask,
+                "centroid_zyx": [round(float(c), 2) for c in coords.mean(axis=0)],
+                "voxel_count": int(c_mask.sum()),
+                "reader_count": n_readers,
+            }
+        )
+    return consensus
 
 
 def load_lidc_case(case_dir: Path, case_id: str | None = None) -> LidcCase:

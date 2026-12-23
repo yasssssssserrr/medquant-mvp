@@ -80,7 +80,13 @@ def test_lidc_idri_dicom_xml_validation_workflow(tmp_path: Path) -> None:
         '<LidcReadMessage xmlns="http://www.nih.gov">\n'
         "  <readingSession>\n"
         "    <unblindedReadNodule>\n"
-        "      <noduleID>Nodule 001</noduleID>\n"
+        "      <noduleID>Nodule 001 R1</noduleID>\n"
+        + "\n".join(rois_xml)
+        + "\n    </unblindedReadNodule>\n"
+        "  </readingSession>\n"
+        "  <readingSession>\n"
+        "    <unblindedReadNodule>\n"
+        "      <noduleID>Nodule 001 R2</noduleID>\n"
         + "\n".join(rois_xml)
         + "\n    </unblindedReadNodule>\n"
         "  </readingSession>\n"
@@ -93,7 +99,9 @@ def test_lidc_idri_dicom_xml_validation_workflow(tmp_path: Path) -> None:
     case_res = results[0]
     assert case_res["is_dicom"] is True
     assert case_res["dicom_validation"]["passed"] is True
+    # Two overlapping radiologist readings must cluster into 1 consensus nodule
     assert case_res["nodule_count"] == 1
+    assert "2 readers" in case_res["nodules"][0]["nodule_id"]
 
     nod = case_res["nodules"][0]
     assert nod["segmentation"]["dice"] > 0.65

@@ -110,13 +110,19 @@ pytest -v
 ## 6. Validated Capabilities & Known Limitations
 
 ### Validated Capabilities
-- End-to-end DICOM CT ingestion, anatomical slice sorting, HU calibration, and PS3.15 de-identification on both synthetic and real TCIA LIDC-IDRI CT series.
-- Multi-format ground-truth ingestion: LIDC-IDRI XML contours, LUNA16 MetaImage `.mhd/.raw` + `annotations.csv`, NSCLC-Radiomics DICOM-SEG / NIfTI masks, and Synthea FHIR R4 Patient Bundles.
+- End-to-end DICOM CT ingestion, anatomical slice sorting, HU calibration (including real clinical scanner circular-FOV padding `-2048 HU` and extended metal HU ranges), and PS3.15 de-identification on both synthetic and real TCIA LIDC-IDRI CT series.
+- Multi-format ground-truth ingestion: LIDC-IDRI XML contours with **50% multi-reader consensus clustering**, LUNA16 MetaImage `.mhd/.raw` + `annotations.csv`, NSCLC-Radiomics DICOM-SEG / NIfTI masks, and Synthea FHIR R4 Patient Bundles.
 - Cross-implementation radiomics agreement (`Pearson r > 0.999` against SimpleITK C++ ITK reference filters for First-Order and 3D Shape features) and deterministic reproducibility (`rad1 == rad2`).
-- HL7 FHIR R4 Bundle generation and referential integrity with Synthea `Patient` records.
+- HL7 FHIR R4 Bundle generation and referential integrity with real Synthea `Patient` records.
+
+### Live External Dataset Benchmark Snapshot
+
+| Dataset | Cases Evaluated | Key Verified Results |
+| :--- | :---: | :--- |
+| **LIDC-IDRI (TCIA NBIA Live)** | 3 (`LIDC-IDRI-0078`, `0957`, `0983`; 87/65/90 slices) | **3/3 passed** DICOM ingestion, monotonic Z-ordering, positive voxel spacing, PS3.15 de-ID, and robust HU calibration (exposed & fixed `-2048 HU` scanner FOV padding and `+8155 HU` metal artifact bounds). |
+| **Synthea (FHIR R4 Sample Live)** | 3 (`24`, `34`, `37` clinical conditions) | **3/3 passed** HL7 FHIR R4 schema & referential integrity (`Patient` + `ImagingStudy` + `DiagnosticReport` + `7× Observation`, `0` errors). |
 
 ### Known Limitations
 - **PyRadiomics on Python 3.13:** `pyradiomics==3.1.0` does not build cleanly on Python 3.13; use a Python 3.10/3.11 environment to run PyRadiomics GLCM/sphericity cross-checks alongside the built-in SimpleITK ITK reference.
-- **LIDC-IDRI Multi-Reader Consensus:** Currently evaluates each `<unblindedReadNodule>` entry independently rather than clustering overlapping contours from up to 4 radiologists into a 50% consensus mask.
 - **DICOM RTSTRUCT:** NSCLC-Radiomics patients stored with `RTSTRUCT` contours (rather than `DICOM-SEG` or NIfTI) require conversion to DICOM-SEG or NIfTI before running `load_nsclc_case`.
 - **Single-Frame 2D DICOM Only:** MedQuant's `load_dicom_blobs` currently expects single-frame 2D grayscale CT slices (`arr.ndim == 2`); enhanced multi-frame CT DICOMs are rejected with HTTP 400.

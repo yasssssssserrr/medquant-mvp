@@ -73,10 +73,13 @@ def validate_dicom_ingestion(
     if not spacing_positive:
         issues.append(f"Non-positive voxel spacing: {study.spacing_mm}")
 
+    # Real clinical CT scanners use -2048/-3024 for circular FOV padding and >6000 HU for metal implants.
+    # Validate physical calibration using robust percentiles alongside extended CT bounds.
     hu_min, hu_max = float(study.volume_hu.min()), float(study.volume_hu.max())
-    hu_calibrated = (-1500.0 <= hu_min <= 500.0) and (-500.0 <= hu_max <= 6000.0)
+    p5, p99 = [float(v) for v in np.percentile(study.volume_hu, [5, 99])]
+    hu_calibrated = (-4096.0 <= hu_min <= 500.0) and (-200.0 <= p99 <= 6000.0) and (p5 <= 200.0) and (hu_max <= 32768.0)
     if not hu_calibrated:
-        issues.append(f"Unexpected HU range: [{hu_min:.1f}, {hu_max:.1f}]")
+        issues.append(f"Unexpected HU calibration: min={hu_min:.1f}, p5={p5:.1f}, p99={p99:.1f}, max={hu_max:.1f}")
 
     phi_removed = str(meta.get("patient_id", "")).startswith("SUBJ-") and len(study.deid_audit) > 0
     if not phi_removed:
