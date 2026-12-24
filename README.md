@@ -47,7 +47,7 @@
   <img src="docs/architecture/architecture.png" width="100%" alt="MedQuant system overview in three layers. Browser: load a study, MPR viewer, seed click, results, report. FastAPI server: de-identify, rebuild volume, segment lesion, measure, report in FHIR. State: study in memory and SQLite. A privacy boundary follows de-identification." />
 </p>
 
-**Figure 1.** System overview. A CT series is (a) de-identified before any pixel is decoded, (b) rebuilt as a volume **V** in Hounsfield units, (c) segmented into a mask **M** from a single click, (d) measured as a feature set **f**, and (e) exported as an HL7 FHIR R4 Bundle. Pixel data stays in memory; SQLite stores only metadata, the audit trail and results. The CT images show the built-in phantom, not a patient. [PDF](docs/architecture/architecture.pdf) · [LaTeX source](docs/architecture/architecture.tex)
+**Figure 1.** System overview. A CT series is (a) de-identified before any pixel is decoded, (b) rebuilt as a volume **V** in Hounsfield units, (c) segmented into a mask **M** from a single click, (d) measured as a feature set **f**, and (e) exported as an HL7 FHIR R4 Bundle. The volume is cached in memory; SQLite stores metadata, the audit trail and results, but no pixels. The CT images show the built-in phantom, not a patient. [PDF](docs/architecture/architecture.pdf) · [LaTeX source](docs/architecture/architecture.tex)
 
 ---
 
