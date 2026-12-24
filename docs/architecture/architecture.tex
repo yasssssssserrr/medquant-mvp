@@ -1,0 +1,189 @@
+% MedQuant system overview, drawn at the width of a two-column paper (17.6 cm).
+% Build: pdflatex architecture.tex && pdftoppm -r 260 -png -singlefile architecture.pdf architecture
+% The CT images are real output of the app for the built-in phantom (seed 42).
+\documentclass[border=2pt]{standalone}
+\usepackage[T1]{fontenc}
+\usepackage[scaled=0.92]{helvet}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage{amsmath,amssymb,tikz}
+\usetikzlibrary{arrows.meta,calc,positioning}
+
+\definecolor{ink}{HTML}{1F2933}
+\definecolor{soft}{HTML}{5B6773}
+\definecolor{rule}{HTML}{C3CAD2}
+\definecolor{band}{HTML}{F3F5F8}
+\definecolor{http}{HTML}{1F5FA8}
+\definecolor{phi}{HTML}{B3261E}
+\definecolor{roi}{HTML}{D9480F}
+
+\newcommand{\notefont}{\fontsize{6.6}{8.2}\selectfont}
+\newcommand{\headfont}{\fontsize{8}{9.6}\selectfont\bfseries}
+\newcommand{\tinyfont}{\fontsize{6}{7.4}\selectfont}
+\newcommand{\V}{\mathbf{V}}
+\newcommand{\M}{\mathbf{M}}
+
+\hyphenpenalty=10000 \exhyphenpenalty=10000
+
+\begin{document}
+\begin{tikzpicture}[
+  x=1cm, y=1cm, text=ink, line cap=round,
+  panel/.style={draw=rule, fill=white, rounded corners=2pt, line width=0.5pt},
+  head/.style={anchor=north west, inner sep=0pt, font=\headfont},
+  note/.style={anchor=north west, inner sep=0pt, font=\notefont, align=flush left, text width=2.76cm},
+  tag/.style={font=\notefont, inner sep=1.2pt},
+  flow/.style={-{Stealth[length=4.6pt,width=4pt]}, draw=ink, line width=0.8pt},
+  call/.style={-{Stealth[length=4.6pt,width=4pt]}, draw=http, line width=0.8pt},
+  img/.style={inner sep=0pt, outer sep=0pt},
+]
+% ---- layers ---------------------------------------------------------------
+\fill[band, rounded corners=3pt] (0,8.05) rectangle (17.9,9.55);
+\fill[band, rounded corners=3pt] (0,1.75) rectangle (17.9,7.05);
+\fill[band, rounded corners=3pt] (0,-0.45) rectangle (17.9,0.95);
+\node[rotate=90, font=\headfont, text=soft] at (0.27,8.80) {Browser};
+\node[rotate=90, font=\headfont, text=soft] at (0.27,4.40) {FastAPI server};
+\node[rotate=90, font=\headfont, text=soft] at (0.27,0.25) {State};
+
+% ---- columns: left edge = 0.62 + 3.46 i, width 3.0 ------------------------
+\foreach \i in {0,...,4} {
+  \draw[panel] ({0.62+3.46*\i},8.20) rectangle ++(3.0,1.20);
+  \draw[panel] ({0.62+3.46*\i},1.90) rectangle ++(3.0,5.00);
+}
+
+% ---- browser layer --------------------------------------------------------
+\foreach \i/\h/\t in {
+  0/Load a study/{DICOM files, a ZIP archive\\or the built-in phantom},
+  1/MPR viewer/{Window/level, MIP slab,\\HU probe, mm ruler},
+  2/Seed click/{Voxel $s=(z,y,x)$,\\optional HU limits $[\ell,u]$},
+  3/Results/{Feature tables, histogram,\\lesion history, CSV},
+  4/Report/{FHIR JSON download,\\de-identification audit}} {
+  \node[head] at ({0.74+3.46*\i},9.27) {\h};
+  \node[note] at ({0.74+3.46*\i},8.88) {\t};
+}
+
+% ---- (a) de-identification ------------------------------------------------
+\node[head] at (0.74,6.76) {(a) De-identify};
+\node[img] at (1.715,5.765) {\includegraphics[width=1.15cm]{ct_axial_a.png}};
+\draw[white, line width=0.7pt] (1.14,5.19) rectangle ++(1.15,1.15);
+\node[img] at (2.015,5.53) {\includegraphics[width=1.15cm]{ct_axial_b.png}};
+\draw[white, line width=0.7pt] (1.44,4.955) rectangle ++(1.15,1.15);
+\node[img] at (2.315,5.295) {\includegraphics[width=1.15cm]{ct_axial.png}};
+\draw[white, line width=0.7pt] (1.74,4.72) rectangle ++(1.15,1.15);
+\node[note] at (0.74,4.42) {%
+  \renewcommand{\arraystretch}{1.08}\setlength{\tabcolsep}{0pt}\tinyfont
+  \begin{tabular}{@{}l@{\hspace{3pt}$\to$\hspace{3pt}}l@{}}
+    Patient ID & salted hash\\
+    Birth date & removed\\
+    Study date & year only\\
+    UIDs       & salted hash\\
+  \end{tabular}};
+\node[note] at (0.74,3.00) {DICOM PS3.15 profile, run on every header before any pixel is decoded};
+
+% ---- (b) HU volume --------------------------------------------------------
+\node[head] at (4.20,6.76) {(b) Rebuild volume};
+\node[img, anchor=south west] (ax) at (4.20,4.72) {\includegraphics[width=1.62cm]{ct_axial.png}};
+\node[img, anchor=south west] (co) at (5.94,5.565) {\includegraphics[width=0.93cm]{ct_coronal.png}};
+\node[img, anchor=south west] (sa) at (5.94,4.72) {\includegraphics[width=0.93cm]{ct_sagittal.png}};
+% crosshair through the seed voxel (x=42, y=58, z=32 of 128 x 128 x 64)
+\begin{scope}[line width=0.45pt, draw=http!55!white]
+  \draw (4.20+1.62*42.5/128,4.72) -- ++(0,1.62);
+  \draw (4.20,{4.72+1.62*(1-58.5/128)}) -- ++(1.62,0);
+  \draw (5.94+0.93*42.5/128,5.565) -- ++(0,0.775);
+  \draw (5.94,{5.565+0.775*32.5/64}) -- ++(0.93,0);
+  \draw (5.94+0.93*58.5/128,4.72) -- ++(0,0.775);
+  \draw (5.94,{4.72+0.775*32.5/64}) -- ++(0.93,0);
+\end{scope}
+\node[note] at (4.20,4.42) {Slices sorted along the normal $\mathbf{n}=\mathbf{r}\times\mathbf{c}$};
+\node[note] at (4.20,3.64) {Stored values $p$ to Hounsfield units:\\[1.5pt]$\V = m\,p + b$};
+\node[note] at (4.20,2.48) {Axial, coronal, sagittal views as PNG};
+
+% ---- (c) segmentation -----------------------------------------------------
+\node[head] at (7.66,6.76) {(c) Segment lesion};
+\node[img, anchor=south west] at (7.66,5.10) {\includegraphics[width=1.24cm]{nodule_raw.png}};
+\node[img, anchor=south west] at (9.18,5.10) {\includegraphics[width=1.24cm]{nodule_seg.png}};
+\draw[yellow, line width=0.7pt] (8.295,5.62) -- ++(0,0.18) (8.205,5.71) -- ++(0.18,0);
+\draw[flow, line width=0.6pt] (8.93,5.72) -- (9.15,5.72);
+\node[tag, anchor=north] at (8.28,5.06) {seed $s$};
+\node[tag, anchor=north] at (9.80,5.06) {mask $\M$};
+\node[note] at (7.66,4.42) {3D region growing from the seed (6-connected):};
+\node[note] at (7.66,3.64) {$\ell \le \V(v) \le u$\\[1.5pt]$\lVert v-s\rVert \le r_{\max}$};
+\node[note] at (7.66,2.78) {Holes are filled; reaching $r_{\max}$ (default 35 mm) is flagged};
+
+% ---- (d) radiomics --------------------------------------------------------
+\node[head] at (11.12,6.76) {(d) Measure};
+% real HU histogram of this lesion (20 bins, counts / 228)
+\begin{scope}[shift={(11.14,5.56)}]
+  \foreach \c [count=\k from 0] in {3,3,10,25,54,99,122,133,214,221,228,161,184,126,88,33,20}
+    \fill[http!70] ({\k*0.047},0) rectangle ++(0.038,{0.72*\c/228});
+  \draw[soft, line width=0.4pt] (-0.02,0) -- (0.82,0);
+\end{scope}
+\node[note, text width=1.85cm] at (12.10,6.34) {\textbf{First-order}\\HU statistics, entropy};
+\begin{scope}[shift={(11.54,4.86)}, rotate=24]
+  \shade[ball color=roi!45] (0,0) ellipse (0.40 and 0.27);
+  \draw[ink, line width=0.5pt, {Stealth[length=2.6pt]}-{Stealth[length=2.6pt]}] (-0.40,0) -- (0.40,0);
+\end{scope}
+\node[note, text width=1.85cm] at (12.10,5.26) {\textbf{3D shape}\\Volume, sphericity, RECIST diameter};
+\begin{scope}[shift={(11.20,3.22)}]
+  \foreach \r in {0,...,4} \foreach \c in {0,...,4} {
+    \pgfmathtruncatemacro{\s}{max(6,78-22*abs(\r-\c)-7*abs(\r-2)-7*abs(\c-2))}
+    \fill[http!\s] ({\c*0.145},{(4-\r)*0.145}) rectangle ++(0.13,0.13);
+  }
+\end{scope}
+\node[note, text width=1.85cm] at (12.10,3.96) {\textbf{3D texture}\\GLCM over 13 directions};
+\node[note] at (11.12,2.78) {IBSI-aligned features, plus a research-only risk score};
+
+% ---- (e) FHIR -------------------------------------------------------------
+\node[head] at (14.58,6.76) {(e) Report in FHIR};
+\begin{scope}[res/.style={draw=ink, fill=white, line width=0.5pt, rounded corners=1.5pt, font=\tinyfont, inner sep=2.6pt, minimum height=0.46cm}]
+  \node[res, minimum width=2.1cm] (dr) at (15.96,6.10) {DiagnosticReport};
+  \node[res, fill=black!6] at (16.69,4.62) {\phantom{Observation}};
+  \node[res, fill=black!3] at (16.64,4.67) {\phantom{Observation}};
+  \node[res] (ob) at (16.59,4.72) {Observation};
+  \node[res, align=center] (im) at (15.14,4.72) {Imaging\\[-1pt]Study};
+  \draw[flow, line width=0.6pt] (dr.south -| ob) -- node[tag, font=\tinyfont, left=1pt] {result} (ob.north);
+  \draw[flow, line width=0.6pt] (dr.south -| im) -- node[tag, font=\tinyfont, right=0.5pt] {study} (im.north);
+  \draw[flow, line width=0.6pt] (ob.west) -- (im.east);
+  \node[tag, font=\tinyfont, anchor=north] at (16.66,4.40) {$\times 7$};
+  \node[tag, font=\tinyfont, anchor=north] at (15.86,4.40) {derivedFrom};
+\end{scope}
+\node[note] at (14.58,3.92) {HL7 FHIR R4 Bundle with coded values:};
+\node[note] at (14.58,3.14) {LOINC, SNOMED CT, DICOM and IBSI codes, UCUM units};
+
+% ---- data between the stages ---------------------------------------------
+\foreach \i/\l in {1/$\V$, 2/$\V$, 3/$\mathbf{f}$}
+  \draw[flow] ({3.62+3.46*\i},5.60) -- node[above=2pt, tag] {\l} ++(0.46,0);
+\node[tag, below=2pt] at (10.77,5.60) {$\M$};
+\draw[flow] (3.62,5.60) -- ++(0.46,0);
+
+% ---- HTTP calls -----------------------------------------------------------
+\begin{scope}[every node/.style={tag, text=http, fill=white, inner sep=1.4pt}]
+  \draw[call] (2.12,8.20) -- node {POST /upload, /phantom} (2.12,6.90);
+  \draw[call] (4.90,6.90) -- node {GET /slice} (4.90,8.20);
+  \draw[call, {Stealth[length=4.6pt,width=4pt]}-{Stealth[length=4.6pt,width=4pt]}] (6.42,6.90) -- node {GET /hu} (6.42,8.20);
+  \draw[call] (9.04,8.20) -- node {POST /segment} (9.04,6.90);
+  \draw[call] (12.50,6.90) -- node {features (JSON)} (12.50,8.20);
+  \draw[call] (15.96,6.90) -- node {Bundle (JSON)} (15.96,8.20);
+\end{scope}
+
+% ---- state layer ----------------------------------------------------------
+\draw[panel] (4.08,-0.30) rectangle (10.54,0.80);
+\node[head] at (4.20,0.66) {Study in memory};
+\node[note, text width=6.2cm] at (4.20,0.28) {$\V$, $\M$ and the latest result, one copy per study\\Least recently used study is dropped above 1 GiB};
+\draw[panel] (12.10,-0.30) rectangle (17.46,0.80);
+\node[head] at (12.22,0.66) {SQLite};
+\node[note, text width=5.1cm] at (12.22,0.28) {Metadata, audit trail, features, FHIR Bundles\\No pixel data};
+\draw[flow] (5.58,1.90) -- node[right, tag] {$\V$} (5.58,0.80);
+\draw[flow] (9.04,1.90) -- node[right, tag] {$\M$} (9.04,0.80);
+\draw[flow] (15.96,1.90) -- node[right, tag] {$\mathbf{f}$, Bundle} (15.96,0.80);
+\draw[flow] (10.54,0.25) -- node[above, tag] {metadata,} node[below, tag] {audit} (12.10,0.25);
+
+% ---- privacy boundary and key --------------------------------------------
+\draw[phi, dashed, line width=0.9pt] (3.85,-0.45) -- (3.85,9.95);
+\node[tag, text=phi, anchor=base east] at (3.78,9.70) {identifiable headers};
+\node[tag, text=phi, anchor=base west] at (3.92,9.70) {de-identified data only};
+\begin{scope}[every node/.style={font=\notefont, anchor=west, inner sep=0pt}]
+  \draw[call] (0.62,0.55) -- ++(0.55,0); \node at (1.30,0.55) {HTTP call or reply};
+  \draw[flow] (0.62,0.22) -- ++(0.55,0); \node at (1.30,0.22) {data inside the server};
+  \draw[phi, dashed, line width=0.9pt] (0.62,-0.11) -- ++(0.55,0); \node at (1.30,-0.11) {privacy boundary};
+\end{scope}
+\end{tikzpicture}
+\end{document}

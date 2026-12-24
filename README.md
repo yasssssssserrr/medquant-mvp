@@ -43,28 +43,11 @@
 
 ## System Architecture
 
-```mermaid
-flowchart LR
-    subgraph Client["Frontend — React 19 + TypeScript + Vite"]
-        MPR["3-Plane MPR Viewport\n(Axial / Coronal / Sagittal)\nW/L · Crosshairs · HU Probe · Ruler"]
-        UI["Quantitative Inspector\nIBSI Radiomics · HU Histogram\nHL7 FHIR R4 · HIPAA Audit"]
-    end
+<p align="center">
+  <img src="docs/architecture/architecture.png" width="100%" alt="MedQuant system overview in three layers. Browser: load a study, MPR viewer, seed click, results, report. FastAPI server: de-identify, rebuild volume, segment lesion, measure, report in FHIR. State: study in memory and SQLite. A privacy boundary follows de-identification." />
+</p>
 
-    subgraph API["Backend — FastAPI (Python 3.13)"]
-        DICOM["DICOM Engine\nPyDICOM · PS3.15 De-ID\nHU Calibration · MPR Renderer"]
-        RAD["Radiomics Engine\n3D Region Growing · Hole Filling\nFirst-Order · 3D Shape · 13-Dir GLCM"]
-        FHIR["FHIR R4 Exporter\nImagingStudy · DiagnosticReport\nLOINC / SNOMED / IBSI Observations"]
-        DB[("SQLite Store\nStudies · Audits · Analyses")]
-    end
-
-    MPR <-->|"REST / PNG / JSON"| DICOM
-    MPR -->|"3D Seed (Z,Y,X)"| RAD
-    RAD --> FHIR
-    DICOM --> DB
-    FHIR --> DB
-    FHIR --> UI
-    RAD --> UI
-```
+**Figure 1.** System overview. A CT series is (a) de-identified before any pixel is decoded, (b) rebuilt as a volume **V** in Hounsfield units, (c) segmented into a mask **M** from a single click, (d) measured as a feature set **f**, and (e) exported as an HL7 FHIR R4 Bundle. Pixel data stays in memory; SQLite stores only metadata, the audit trail and results. The CT images show the built-in phantom, not a patient. [PDF](docs/architecture/architecture.pdf) · [LaTeX source](docs/architecture/architecture.tex)
 
 ---
 
