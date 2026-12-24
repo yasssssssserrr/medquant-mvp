@@ -6,6 +6,9 @@ import asyncio
 import hashlib
 import io
 import json
+import os
+import subprocess
+import sys
 import warnings
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -451,6 +454,29 @@ def test_other_people_cannot_find_or_read_uploads(ct_paths) -> None:
     assert "access-control-allow-origin" not in resp.headers
     assert len(resp.json()["study_id"]) == len("dicom-") + 32
     assert client.get("/api/studies").status_code == 404
+
+
+def _run_app(code: str, **settings: str) -> list[str]:
+    """Run code against an app started with these MEDQUANT_ settings, and return the printed words."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MEDQUANT_")} | settings
+    code = "from fastapi.testclient import TestClient\nfrom app import main\nc = TestClient(main.app)\n" + code
+    return subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True).stdout.split()
+
+
+def test_uploads_can_be_turned_off() -> None:
+    code = """
+for path in ("upload", "upload%0A"):  # routes also match with a trailing line break
+    print(c.post(f"/api/studies/{path}", files={"files": b"x"}).status_code)
+print(c.get("/api/health").json()["uploads_enabled"], c.post("/api/studies/phantom").status_code)
+"""
+    assert _run_app(code) == ["400", "400", "True", "200"]
+    assert _run_app(code, MEDQUANT_UPLOADS="off") == ["405", "405", "False", "200"]
+    assert _run_app(code, MEDQUANT_UPLOADS="flase") == ["405", "405", "False", "200"]  # a typo must not open uploads
+
+
+def test_cache_limit_comes_from_the_environment() -> None:
+    assert _run_app("print(main.MAX_CACHED_BYTES)") == [str(1024**3)]
+    assert _run_app("print(main.MAX_CACHED_BYTES)", MEDQUANT_CACHE_MB="256") == [str(256 * 1024**2)]
 
 
 def test_probe_in_mip_mode_returns_the_voxel_that_is_shown() -> None:

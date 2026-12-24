@@ -99,6 +99,14 @@ uvicorn app.main:app --reload --port 8000
 
 Interactive OpenAPI docs will be available at `http://127.0.0.1:8000/docs`.
 
+Optional settings, as environment variables:
+
+| Variable | Default | Effect |
+| :--- | :--- | :--- |
+| `MEDQUANT_UPLOADS` | `on` | Any other value turns uploads off. Use `off` for a public demo: the app has no login. |
+| `MEDQUANT_CACHE_MB` | `1024` | Memory limit for loaded volumes. The phantom needs 4 MB per visitor. |
+| `MEDQUANT_DEID_SALT` | random | Secret that keeps pseudonyms stable across restarts. |
+
 ### 2. Start the Frontend (Port 5173)
 
 ```bash
@@ -136,7 +144,7 @@ pip install -r requirements-dev.txt
 pytest -v
 ```
 
-On Python 3.13, add `-c constraints.txt` to install the exact versions that Docker and GitHub Actions use. Every push runs these tests, the frontend build and a Docker build ([`ci.yml`](.github/workflows/ci.yml)).
+On Python 3.13, add `-c constraints.txt` to install the exact versions that Docker and GitHub Actions use. Every push runs these tests, the frontend build and a Docker build ([`ci.yml`](.github/workflows/ci.yml)). On `main`, the tested image is then published as `ghcr.io/yasssssssserrr/medquant-mvp:<commit>`.
 
 Tests verify:
 1. **DICOM PS3.15 De-Identification:** Confirms all mock PHI (`PatientName`, `PatientID`, `PatientBirthDate`, `ReferringPhysicianName`) is redacted/pseudonymized and logged.

@@ -16,6 +16,11 @@ async function jsonOrThrow<T>(res: Response): Promise<T> {
   return (await res.json()) as T;
 }
 
+export async function uploadsEnabled(): Promise<boolean> {
+  const res = await fetch(`${API_BASE}/health`);
+  return (await jsonOrThrow<{ uploads_enabled: boolean }>(res)).uploads_enabled;
+}
+
 export async function createPhantomStudy(seed = 42): Promise<StudyResponse> {
   const res = await fetch(`${API_BASE}/studies/phantom?seed=${seed}`, { method: "POST" });
   return jsonOrThrow<StudyResponse>(res);

@@ -22,6 +22,7 @@ import {
   segmentLesion,
   sliceImageUrl,
   uploadDicomFiles,
+  uploadsEnabled,
 } from "./api";
 import type { AnalysisResult, DefaultSeed, HistogramBin, HuProbe, Plane, StudyResponse } from "./types";
 
@@ -111,6 +112,7 @@ export function App() {
   const [copiedFhir, setCopiedFhir] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [canUpload, setCanUpload] = useState(false);
   const probeTimerRef = useRef<number | null>(null);
   const activeStudyIdRef = useRef<string | null>(null);
 
@@ -206,6 +208,11 @@ export function App() {
     autoLoadedRef.current = true;
     void handleLoadPhantom();
   }, [handleLoadPhantom]);
+
+  useEffect(() => {
+    // No answer keeps the button hidden; the phantom load reports an unreachable server
+    uploadsEnabled().then(setCanUpload).catch(() => {});
+  }, []);
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!e.target.files?.length) return;
@@ -575,10 +582,12 @@ export function App() {
             style={{ display: "none" }}
             onChange={handleUpload}
           />
-          <button className="btn" onClick={() => fileInputRef.current?.click()} disabled={loading || segmenting}>
-            <Upload size={14} />
-            Upload DICOM / ZIP
-          </button>
+          {canUpload && (
+            <button className="btn" onClick={() => fileInputRef.current?.click()} disabled={loading || segmenting}>
+              <Upload size={14} />
+              Upload DICOM / ZIP
+            </button>
+          )}
         </div>
       </header>
 
@@ -836,7 +845,7 @@ export function App() {
           ) : (
             <div className="empty-state">
               <Activity size={36} color="#22d3ee" />
-              <div>Load the 3D Thoracic CT Phantom or upload a DICOM series to begin.</div>
+              <div>Load the 3D Thoracic CT Phantom{canUpload && " or upload a DICOM series"} to begin.</div>
             </div>
           )}
         </main>

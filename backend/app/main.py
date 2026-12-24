@@ -33,6 +33,9 @@ from .storage import MedQuantStore
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 store = MedQuantStore(DATA_DIR / "medquant.db")
 
+# Anything but "on" turns uploads off, so a typo cannot open a public demo to real scans
+UPLOADS_ENABLED = os.getenv("MEDQUANT_UPLOADS", "on") == "on"
+
 logger = logging.getLogger("medquant")
 if not os.getenv("MEDQUANT_DEID_SALT"):
     logger.warning("MEDQUANT_DEID_SALT is not set: patient pseudonyms will change on every restart.")
@@ -74,7 +77,7 @@ async def _unhandled_exception_handler(_request: Request, exc: Exception) -> JSO
 
 # In-memory volume cache for low-latency MPR slicing & 3D segmentation
 # shortcut: one cache per process, limited by MAX_CACHED_BYTES; upgrade to disk-backed zarr/memmap for multi-worker production.
-MAX_CACHED_BYTES = 1024 * 1024 * 1024
+MAX_CACHED_BYTES = int(os.getenv("MEDQUANT_CACHE_MB", "1024")) * 1024 * 1024
 STUDIES: OrderedDict[str, VolumeStudy] = OrderedDict()
 _STUDIES_LOCK = threading.Lock()
 
@@ -116,6 +119,7 @@ def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "loaded_studies": len(STUDIES),
+        "uploads_enabled": UPLOADS_ENABLED,
         "window_presets": WINDOW_PRESETS,
     }
 
@@ -139,7 +143,6 @@ def create_phantom_study(seed: int = Query(default=42, ge=0, le=99999)) -> dict[
     }
 
 
-@app.post("/api/studies/upload")
 def upload_dicom_study(files: list[UploadFile] = File(...)) -> dict[str, Any]:
     """Upload one or more DICOM (.dcm) files or a .zip archive of a DICOM series."""
     # Not async: parsing takes seconds and must run in a worker thread, or it blocks every other request
@@ -180,6 +183,10 @@ def upload_dicom_study(files: list[UploadFile] = File(...)) -> dict[str, Any]:
         "deid_audit": study.deid_audit,
         "default_seeds": study.default_seeds,
     }
+
+
+if UPLOADS_ENABLED:  # without the route, no spelling of the address can reach the upload code
+    app.post("/api/studies/upload")(upload_dicom_study)
 
 
 @app.get("/api/studies/{study_id}")
