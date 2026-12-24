@@ -58,12 +58,14 @@ export async function probeHu(
   index: number,
   row: number,
   col: number,
+  mipSlab: number,
 ): Promise<HuProbe> {
   const params = new URLSearchParams({
     plane,
     index: String(index),
     row: String(row),
     col: String(col),
+    mip_slab: String(mipSlab),
   });
   const res = await fetch(`${API_BASE}/studies/${encodeURIComponent(studyId)}/hu?${params.toString()}`);
   return jsonOrThrow<HuProbe>(res);

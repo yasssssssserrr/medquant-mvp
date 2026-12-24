@@ -66,7 +66,7 @@ def segment_lesion_3d(
     mask = np.zeros_like(volume_hu, dtype=bool)
     mask[z0:z1, y0:y1, x0:x1] = sub_mask
 
-    coords = np.argwhere(mask)
+    coords = np.argwhere(sub_mask) + (z0, y0, x0)
     centroid_zyx = [round(float(c), 2) for c in coords.mean(axis=0)]
     bbox_min = [int(v) for v in coords.min(axis=0)]
     bbox_max = [int(v) for v in coords.max(axis=0)]
@@ -76,7 +76,9 @@ def segment_lesion_3d(
         "seed_hu": round(seed_hu, 1),
         "lower_hu": round(float(lower_hu), 1),
         "upper_hu": round(float(upper_hu), 1),
-        "voxel_count": int(mask.sum()),
+        "voxel_count": len(coords),
+        # The ROI touches the search sphere, so the real structure may be larger
+        "hit_radius_cap": bool((dist_mm[sub_mask] > max_radius_mm - max(spacing_mm)).any()),
         "centroid_zyx": centroid_zyx,
         "bbox_min_zyx": bbox_min,
         "bbox_max_zyx": bbox_max,
@@ -86,18 +88,10 @@ def segment_lesion_3d(
 
 def _compute_glcm_3d(volume_hu: np.ndarray, mask: np.ndarray, bin_width: float = 25.0) -> dict[str, float]:
     """IBSI-aligned symmetric 3D GLCM averaged over 13 unique 3D directions within the ROI mask."""
-    coords = np.argwhere(mask)
-    z0, y0, x0 = coords.min(axis=0)
-    z1, y1, x1 = coords.max(axis=0) + 1
-
-    sub_v = volume_hu[z0:z1, y0:y1, x0:x1]
-    sub_m = mask[z0:z1, y0:y1, x0:x1]
-
-    roi_vals = sub_v[sub_m]
-    vmin = float(roi_vals.min())
-    bins = np.floor((sub_v - vmin) / max(bin_width, 1.0)).astype(np.int32)
+    vmin = float(volume_hu[mask].min())
+    bins = np.floor((volume_hu - vmin) / max(bin_width, 1.0)).astype(np.int32)
     bins = np.clip(bins, 0, 255)
-    n_levels = int(bins[sub_m].max()) + 1
+    n_levels = int(bins[mask].max()) + 1
 
     if n_levels < 2:
         return {
@@ -141,7 +135,7 @@ def _compute_glcm_3d(volume_hu: np.ndarray, mask: np.ndarray, bin_width: float =
         "joint_entropy": [],
     }
 
-    sz, sy, sx = sub_m.shape
+    sz, sy, sx = mask.shape
     for dz, dy, dx in offsets:
         z_a = slice(max(0, -dz), min(sz, sz - dz))
         y_a = slice(max(0, -dy), min(sy, sy - dy))
@@ -151,7 +145,7 @@ def _compute_glcm_3d(volume_hu: np.ndarray, mask: np.ndarray, bin_width: float =
         y_b = slice(max(0, dy), min(sy, sy + dy))
         x_b = slice(max(0, dx), min(sx, sx + dx))
 
-        valid = sub_m[z_a, y_a, x_a] & sub_m[z_b, y_b, x_b]
+        valid = mask[z_a, y_a, x_a] & mask[z_b, y_b, x_b]
         if not np.any(valid):
             continue
 
@@ -346,6 +340,9 @@ def extract_radiomics(
     """Extract IBSI-aligned First-Order, 3D Shape, and 3D GLCM radiomics features."""
     if not np.any(mask):
         raise ValueError("Segmentation mask is empty; cannot compute radiomics.")
+    # Work on the bounding box of the ROI only; the steps below would otherwise scan the whole CT many times
+    box = ndimage.find_objects(mask.astype(np.uint8))[0]
+    volume_hu, mask = volume_hu[box], mask[box]
 
     vals = volume_hu[mask].astype(np.float64)
     mean_v = float(np.mean(vals))

@@ -19,6 +19,8 @@ This guide documents how to validate **MedQuant** against publicly available cli
 
 ## 2. Dataset Acquisition (Small Subset First: 3–5 Patients)
 
+Install the validation dependencies first: `pip install -r backend/requirements-dev.txt`.
+
 ### A. LIDC-IDRI (TCIA NBIA API or NBIA Data Retriever)
 MedQuant includes an explicit, opt-in TCIA NBIA subset downloader capped at `<= 5` patients (never runs automatically):
 
@@ -56,9 +58,9 @@ python -m validation.runner --dataset synthea --data-dir /external/synthea --out
 ## 3. Format Conversions & Preprocessing Assumptions
 
 1. **DICOM Ingestion & HU Calibration (`app/dicom_engine.py`):**
-   - Slices are sorted anatomically by `ImagePositionPatient[2]` (fallback: `SliceLocation`, then `InstanceNumber`).
+   - Slices are sorted by `ImagePositionPatient` along the slice normal from `ImageOrientationPatient` (fallback: `SliceLocation`, then `InstanceNumber`). Only the largest series is used, without duplicate slices.
    - Raw pixels are converted to `float32` Hounsfield Units via `HU = raw * RescaleSlope + RescaleIntercept`.
-   - Slice thickness `dz` is derived from `|IPP_z[1] - IPP_z[0]|` when non-zero, falling back to `SliceThickness`.
+   - Slice spacing `dz` is the median distance between slices along the normal, falling back to `SliceThickness`.
    - HIPAA Safe Harbor / DICOM PS3.15 de-identification runs in-memory on every ingested series before analysis.
 2. **LIDC-IDRI XML Contour Rasterization (`validation/datasets.py`):**
    - XML namespaces (e.g., `http://www.nih.gov`) are normalized by local tag name.
@@ -73,7 +75,7 @@ python -m validation.runner --dataset synthea --data-dir /external/synthea --out
    - Supports multi-frame **DICOM-SEG** (`Modality == "SEG"`), mapping frames via `PerFrameFunctionalGroupsSequence` (`ReferencedSOPInstanceUID` or `PlanePositionSequence.ImagePositionPatient[2]`), as well as `.nii`, `.nii.gz`, `.mhd`, `.nrrd`, and `.npy` masks.
 5. **Independent Radiomics Reference (`validation/metrics.py`):**
    - Automatically uses **PyRadiomics** (`RadiomicsFeatureExtractor`, `binWidth=25.0`) when installed (recommended on Python 3.9–3.11).
-   - On Python 3.13 (where `pyradiomics==3.1.0` fails C-extension compilation from sdist), automatically falls back to an independent **SimpleITK C++ ITK** reference (`LabelIntensityStatisticsImageFilter` + `LabelShapeStatisticsImageFilter` + `scipy.stats`), reporting `"reference_backend": "simpleitk_itk"` in every report.
+   - On Python 3.13 (where `pyradiomics==3.1.0` fails C-extension compilation from sdist), automatically falls back to an independent **SimpleITK C++ ITK** reference (`LabelIntensityStatisticsImageFilter` + `LabelShapeStatisticsImageFilter`), reporting `"reference_backend": "simpleitk_itk"` in every report.
 
 ---
 
@@ -88,7 +90,7 @@ Every run produces two structured artifacts in `--out-dir`:
 | **Segmentation** | Dice Similarity Coefficient (DSC), Intersection over Union (IoU / Jaccard) |
 | **Volume** | Absolute error ($\text{mm}^3$), Relative error (%) |
 | **Nodule Localization** | 3D physical Euclidean distance ($\text{mm}$) between centroids |
-| **Radiomics** | Feature-by-feature absolute/relative error, MAE, Pearson correlation ($r$) vs. PyRadiomics / SimpleITK ITK |
+| **Radiomics** | Feature-by-feature absolute/relative error and the largest relative error vs. PyRadiomics / SimpleITK ITK |
 | **DICOM Ingestion** | Metadata consistency, monotonic slice ordering, positive voxel spacing, HU calibration range, PS3.15 PHI removal |
 | **HL7 FHIR R4** | Bundle structure, required fields (`ImagingStudy`, `DiagnosticReport`, `Observation`), UCUM units, ISO-8601 dates, and intra-bundle referential integrity |
 
@@ -96,8 +98,8 @@ Every run produces two structured artifacts in `--out-dir`:
 
 ## 5. Automated Testing Separation
 
-- **Synthetic App & API Tests:** `backend/tests/test_medquant.py` (5 tests) — tests synthetic phantom generation, API endpoints, upload validation, and analytical sphere geometry.
-- **Dataset Validation Pipeline Tests:** `backend/tests/test_validation_pipeline.py` (5 tests) — tests quantitative metrics, LIDC-IDRI XML + DICOM workflow, LUNA16 `.mhd/.raw` + CSV workflow, NSCLC DICOM-SEG workflow, and Synthea FHIR R4 integration + report generation.
+- **Synthetic App & API Tests:** `backend/tests/test_medquant.py` — tests synthetic phantom generation, API endpoints, upload validation, and analytical sphere geometry.
+- **Dataset Validation Pipeline Tests:** `backend/tests/test_validation_pipeline.py` — tests quantitative metrics, LIDC-IDRI XML + DICOM workflow, LUNA16 `.mhd/.raw` + CSV workflow, NSCLC DICOM-SEG workflow, and Synthea FHIR R4 integration + report generation.
 
 Run both suites:
 ```bash
@@ -112,7 +114,7 @@ pytest -v
 ### Validated Capabilities
 - End-to-end DICOM CT ingestion, anatomical slice sorting, HU calibration (including real clinical scanner circular-FOV padding `-2048 HU` and extended metal HU ranges), and PS3.15 de-identification on both synthetic and real TCIA LIDC-IDRI CT series.
 - Multi-format ground-truth ingestion: LIDC-IDRI XML contours with **50% multi-reader consensus clustering**, LUNA16 MetaImage `.mhd/.raw` + `annotations.csv`, NSCLC-Radiomics DICOM-SEG / NIfTI masks, and Synthea FHIR R4 Patient Bundles.
-- Cross-implementation radiomics agreement (`Pearson r > 0.999` against SimpleITK C++ ITK reference filters for First-Order and 3D Shape features) and deterministic reproducibility (`rad1 == rad2`).
+- Cross-implementation radiomics agreement (every compared First-Order and 3D Shape feature within 5% of the SimpleITK C++ ITK reference filters on the test fixtures) and deterministic reproducibility (`rad1 == rad2`).
 - HL7 FHIR R4 Bundle generation and referential integrity with real Synthea `Patient` records.
 
 ### Live External Dataset Benchmark Snapshot

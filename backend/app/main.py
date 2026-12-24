@@ -3,20 +3,22 @@
 from __future__ import annotations
 
 import logging
+import os
+import tempfile
+import threading
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 
 from .dicom_engine import (
     MAX_UPLOAD_BYTES,
-    MAX_UPLOAD_FILES,
     WINDOW_PRESETS,
     VolumeStudy,
     extract_mpr_slice,
@@ -32,6 +34,8 @@ DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 store = MedQuantStore(DATA_DIR / "medquant.db")
 
 logger = logging.getLogger("medquant")
+if not os.getenv("MEDQUANT_DEID_SALT"):
+    logger.warning("MEDQUANT_DEID_SALT is not set: patient pseudonyms will change on every restart.")
 
 app = FastAPI(
     title="MedQuant API",
@@ -42,7 +46,16 @@ app = FastAPI(
 
 @app.middleware("http")
 async def _security_headers(request: Request, call_next):  # type: ignore[no-untyped-def]
-    response = await call_next(request)
+    # The form parser stores the whole body on disk before the endpoint runs, so stop oversized requests here.
+    response: Response
+    if int(request.headers.get("content-length", 0)) > MAX_UPLOAD_BYTES + 1024 * 1024:
+        response = JSONResponse(
+            status_code=413, content={"detail": f"Upload exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit."}
+        )
+    elif request.method == "POST" and "transfer-encoding" in request.headers:
+        response = JSONResponse(status_code=411, content={"detail": "Content-Length header is required."})
+    else:
+        response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
@@ -58,30 +71,21 @@ async def _unhandled_exception_handler(_request: Request, exc: Exception) -> JSO
         content={"detail": "Internal server error. Check server logs for details.", "error_type": type(exc).__name__},
     )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
 # In-memory volume cache for low-latency MPR slicing & 3D segmentation
-# shortcut: in-memory volume cache holds up to MAX_CACHED_STUDIES per process; upgrade to disk-backed zarr/memmap for multi-worker production.
-MAX_CACHED_STUDIES = 8
-STUDIES: dict[str, VolumeStudy] = {}
-MASKS: dict[str, np.ndarray] = {}
-LATEST_ANALYSIS: dict[str, dict[str, Any]] = {}
+# shortcut: one cache per process, limited by MAX_CACHED_BYTES; upgrade to disk-backed zarr/memmap for multi-worker production.
+MAX_CACHED_BYTES = 1024 * 1024 * 1024
+STUDIES: OrderedDict[str, VolumeStudy] = OrderedDict()
+_STUDIES_LOCK = threading.Lock()
 
 
 def _cache_study(study: VolumeStudy) -> None:
-    STUDIES.pop(study.study_id, None)
-    STUDIES[study.study_id] = study
-    while len(STUDIES) > MAX_CACHED_STUDIES:
-        oldest_id = next(iter(STUDIES))
-        STUDIES.pop(oldest_id, None)
-        MASKS.pop(oldest_id, None)
-        LATEST_ANALYSIS.pop(oldest_id, None)
+    """Store a study or mark it as just used, then drop the least recently used ones above the memory limit."""
+    with _STUDIES_LOCK:
+        STUDIES[study.study_id] = study
+        STUDIES.move_to_end(study.study_id)
+        while len(STUDIES) > 1 and sum(s.volume_hu.nbytes for s in STUDIES.values()) > MAX_CACHED_BYTES:
+            STUDIES.popitem(last=False)
 
 
 class SegmentRequest(BaseModel):
@@ -103,6 +107,7 @@ def _get_study_or_404(study_id: str) -> VolumeStudy:
     study = STUDIES.get(study_id)
     if study is None:
         raise HTTPException(status_code=404, detail=f"Study '{study_id}' not loaded.")
+    _cache_study(study)
     return study
 
 
@@ -115,57 +120,36 @@ def health() -> dict[str, Any]:
     }
 
 
-@app.get("/api/studies")
-def list_studies() -> dict[str, Any]:
-    return {
-        "studies": [
-            {
-                "study_id": s.study_id,
-                "metadata": s.metadata,
-                "default_seeds": s.default_seeds,
-                "has_mask": s.study_id in MASKS,
-            }
-            for s in STUDIES.values()
-        ]
-    }
-
-
 @app.post("/api/studies/phantom")
 def create_phantom_study(seed: int = Query(default=42, ge=0, le=99999)) -> dict[str, Any]:
     """Generate a real 64-slice 3D thoracic CT DICOM series, apply HIPAA PS3.15 de-identification, and load it."""
-    study_id = f"ct-phantom-{seed}"
-    existing = STUDIES.get(study_id)
-    if existing is None:
-        dcm_dir = DATA_DIR / "dicom" / study_id
-        paths, default_seeds = generate_ct_phantom_series(dcm_dir, seed=seed)
+    study_id = f"ct-phantom-{seed}-{uuid.uuid4().hex}"  # one copy per visitor, so masks are not shared
+    with tempfile.TemporaryDirectory() as tmp:
+        paths, default_seeds = generate_ct_phantom_series(Path(tmp), seed=seed)
         blobs = [(p.name, p.read_bytes()) for p in paths]
-        existing = load_dicom_blobs(blobs, study_id=study_id, default_seeds=default_seeds)
-        store.save_study(study_id, existing.metadata, existing.deid_audit, existing.default_seeds)
-    _cache_study(existing)
+    study = load_dicom_blobs(blobs, study_id=study_id, default_seeds=default_seeds)
+    _cache_study(study)
+    store.save_study(study_id, study.metadata, study.deid_audit, study.default_seeds)
 
     return {
-        "study_id": existing.study_id,
-        "metadata": existing.metadata,
-        "deid_audit": existing.deid_audit,
-        "default_seeds": existing.default_seeds,
+        "study_id": study.study_id,
+        "metadata": study.metadata,
+        "deid_audit": study.deid_audit,
+        "default_seeds": study.default_seeds,
     }
 
 
 @app.post("/api/studies/upload")
-async def upload_dicom_study(files: list[UploadFile] = File(...)) -> dict[str, Any]:
+def upload_dicom_study(files: list[UploadFile] = File(...)) -> dict[str, Any]:
     """Upload one or more DICOM (.dcm) files or a .zip archive of a DICOM series."""
-    if not files:
-        raise HTTPException(status_code=400, detail="No files uploaded.")
-    if len(files) > MAX_UPLOAD_FILES:
-        raise HTTPException(status_code=413, detail=f"Too many files (max {MAX_UPLOAD_FILES}).")
-
+    # Not async: parsing takes seconds and must run in a worker thread, or it blocks every other request
     blobs: list[tuple[str, bytes]] = []
     total_size = 0
     chunk_size = 1024 * 1024  # 1 MB streaming chunks to prevent OOM before cap check
     for f in files:
         buf = bytearray()
         while True:
-            chunk = await f.read(chunk_size)
+            chunk = f.file.read(chunk_size)
             if not chunk:
                 break
             total_size += len(chunk)
@@ -179,7 +163,7 @@ async def upload_dicom_study(files: list[UploadFile] = File(...)) -> dict[str, A
             safe_name = Path(f.filename or "slice.dcm").name
             blobs.append((safe_name, bytes(buf)))
 
-    study_id = f"dicom-{uuid.uuid4().hex[:8]}"
+    study_id = f"dicom-{uuid.uuid4().hex}"  # whoever knows the id can open the study, so it must not be guessable
     try:
         study = load_dicom_blobs(blobs, study_id=study_id)
     except ValueError as exc:
@@ -206,8 +190,8 @@ def get_study(study_id: str) -> dict[str, Any]:
         "metadata": study.metadata,
         "deid_audit": study.deid_audit,
         "default_seeds": study.default_seeds,
-        "has_mask": study_id in MASKS,
-        "latest_analysis": LATEST_ANALYSIS.get(study_id),
+        "has_mask": study.mask is not None,
+        "latest_analysis": study.latest_analysis,
     }
 
 
@@ -223,7 +207,7 @@ def get_mpr_slice(
     mip_slab: int = Query(default=1, ge=1, le=25),
 ) -> Response:
     study = _get_study_or_404(study_id)
-    mask = MASKS.get(study_id) if show_mask else None
+    mask = study.mask if show_mask else None
     png = render_mpr_png(
         study.volume_hu,
         plane=plane,
@@ -244,8 +228,12 @@ def probe_hu(
     index: int = Query(default=0, ge=0),
     row: int = Query(..., ge=0),
     col: int = Query(..., ge=0),
+    mip_slab: int = Query(default=1, ge=1, le=25),
 ) -> dict[str, Any]:
-    """Return exact calibrated Hounsfield Unit and 3D (z, y, x) voxel coordinate for an MPR image pixel."""
+    """Return exact calibrated Hounsfield Unit and 3D (z, y, x) voxel coordinate for an MPR image pixel.
+
+    With mip_slab > 1 this is the brightest voxel of the slab, the one the MIP image shows.
+    """
     study = _get_study_or_404(study_id)
     nz, ny, nx = study.volume_hu.shape
     sl, idx = extract_mpr_slice(study.volume_hu, plane, index)
@@ -259,8 +247,16 @@ def probe_hu(
     else:
         z, y, x = (nz - 1 - r), c, idx
 
+    pos = [z, y, x]
+    axis = ("axial", "coronal", "sagittal").index(plane)
+    start = max(0, idx - mip_slab // 2)
+    line = study.volume_hu[tuple(slice(start, idx + mip_slab // 2 + 1) if i == axis else p for i, p in enumerate(pos))]
+    pos[axis] = start + int(line.argmax())
+    z, y, x = pos
+
     hu = float(study.volume_hu[z, y, x])
-    in_mask = bool(MASKS[study_id][z, y, x]) if study_id in MASKS else False
+    mask = study.mask
+    in_mask = mask is not None and bool(mask[z, y, x])
     return {
         "z": z,
         "y": y,
@@ -298,7 +294,6 @@ def run_segmentation_and_radiomics(study_id: str, req: SegmentRequest) -> dict[s
     fhir_bundle = build_fhir_r4_bundle(study.metadata, seg_info, radiomics)
 
     analysis_id = f"an-{uuid.uuid4().hex[:8]}"
-    MASKS[study_id] = mask
     result = {
         "analysis_id": analysis_id,
         "study_id": study_id,
@@ -306,15 +301,14 @@ def run_segmentation_and_radiomics(study_id: str, req: SegmentRequest) -> dict[s
         "radiomics": radiomics,
         "fhir_bundle": fhir_bundle,
     }
-    LATEST_ANALYSIS[study_id] = result
+    study.mask, study.latest_analysis = mask, result
     store.save_analysis(analysis_id, study_id, seg_info, radiomics, fhir_bundle)
     return result
 
 
 @app.get("/api/studies/{study_id}/fhir")
 def get_fhir_bundle(study_id: str) -> JSONResponse:
-    _get_study_or_404(study_id)
-    analysis = LATEST_ANALYSIS.get(study_id)
+    analysis = _get_study_or_404(study_id).latest_analysis
     if analysis is None:
         raise HTTPException(status_code=404, detail="No segmentation analysis yet. Run segmentation first.")
     return JSONResponse(
@@ -331,9 +325,8 @@ def list_study_analyses(study_id: str) -> dict[str, Any]:
 
 @app.delete("/api/studies/{study_id}/mask")
 def clear_mask(study_id: str) -> dict[str, str]:
-    _get_study_or_404(study_id)
-    MASKS.pop(study_id, None)
-    LATEST_ANALYSIS.pop(study_id, None)
+    study = _get_study_or_404(study_id)
+    study.mask = study.latest_analysis = None
     return {"status": "cleared"}
 
 

@@ -19,9 +19,12 @@ from pydicom.sequence import Sequence
 from pydicom.uid import ExplicitVRLittleEndian, generate_uid
 
 from app.dicom_engine import generate_ct_phantom_series
+from app.radiomics_engine import extract_radiomics
 from validation.metrics import (
+    compare_radiomics_reference,
     localization_error_mm,
     segmentation_metrics,
+    validate_fhir_r4_bundle,
     volume_error_metrics,
 )
 from validation.runner import (
@@ -107,7 +110,7 @@ def test_lidc_idri_dicom_xml_validation_workflow(tmp_path: Path) -> None:
     assert nod["segmentation"]["dice"] > 0.65
     assert nod["segmentation"]["iou"] > 0.50
     assert nod["localization_error_mm"] < 3.0
-    assert nod["radiomics_reference"]["pearson_r"] > 0.999
+    assert nod["radiomics_reference"]["max_rel_error_pct"] < 5.0
     assert nod["fhir_validation"]["valid"] is True
 
     json_p, csv_p = write_validation_reports({"dataset": "lidc", "cases": results}, tmp_path / "reports")
@@ -148,7 +151,7 @@ def test_luna16_metaimage_validation_workflow(tmp_path: Path) -> None:
     ann = results[0]["annotations"][0]
     assert ann["localization_error_mm"] < 1.0
     assert ann["volume_error"]["rel_error_pct"] < 15.0
-    assert ann["radiomics_reference"]["pearson_r"] > 0.999
+    assert ann["radiomics_reference"]["max_rel_error_pct"] < 5.0
 
 
 def test_nsclc_dicom_seg_validation_workflow(tmp_path: Path) -> None:
@@ -202,7 +205,7 @@ def test_nsclc_dicom_seg_validation_workflow(tmp_path: Path) -> None:
     assert res["mask_source"] == "DICOM-SEG"
     assert res["dicom_validation"]["passed"] is True
     assert res["reproducible"] is True
-    assert res["radiomics_reference"]["pearson_r"] > 0.999
+    assert res["radiomics_reference"]["max_rel_error_pct"] < 5.0
     assert res["fhir_validation"]["valid"] is True
 
 
@@ -275,3 +278,53 @@ def test_lidc_exclusion_cavity_and_three_reader_consensus(tmp_path: Path) -> Non
     assert bool(m[10, 22, 22]) is True   # 3/3 readers -> included
     assert bool(m[10, 30, 30]) is False  # 1/3 readers (R1 & R2 excluded cavity) -> excluded
     assert bool(m[10, 25, 48]) is False  # 1/3 readers (only R3 outlier) -> excluded by 50% consensus
+
+
+def test_reference_comparison_notices_one_wrong_feature() -> None:
+    z, y, x = np.ogrid[:30, :30, :30]
+    mask = (z - 15) ** 2 + (y - 15) ** 2 + (x - 15) ** 2 <= 9**2
+    noise = np.random.default_rng(0).gamma(2.0, 20.0, mask.shape)
+    vol = np.where(mask, noise, -800.0).astype(np.float32)
+    rad = extract_radiomics(vol, mask, (1.0, 1.0, 1.0))
+    assert compare_radiomics_reference(vol, mask, (1.0, 1.0, 1.0), rad)["max_rel_error_pct"] < 5.0
+
+    rad["first_order"]["skewness"] *= 2
+    assert compare_radiomics_reference(vol, mask, (1.0, 1.0, 1.0), rad)["max_rel_error_pct"] > 90.0
+
+
+def test_fhir_validator_rejects_total_on_a_collection() -> None:
+    errors = validate_fhir_r4_bundle({"resourceType": "Bundle", "type": "collection", "total": 1, "entry": [{}]})["errors"]
+    assert any("bdl-1" in e for e in errors)
+
+
+def test_duplicate_and_extra_series_slices_do_not_shift_ground_truth(tmp_path: Path) -> None:
+    from validation.datasets import load_lidc_case
+
+    case_dir = tmp_path / "LIDC-IDRI-0002"
+    paths, _ = generate_ct_phantom_series(case_dir, seed=8)
+    # Slices below the nodule: a file stored twice, and one slice of a second CT series
+    (case_dir / "copy.dcm").write_bytes(paths[0].read_bytes())
+    other = pydicom.dcmread(paths[1])
+    other.SeriesInstanceUID, other.SOPInstanceUID = generate_uid(), generate_uid()
+    other.save_as(case_dir / "other_series.dcm", enforce_file_format=True)
+
+    uid = pydicom.dcmread(paths[20]).SOPInstanceUID
+    edges = "".join(f"<edgeMap><xCoord>{x}</xCoord><yCoord>{y}</yCoord></edgeMap>" for x, y in ((5, 5), (15, 5), (15, 15)))
+    (case_dir / "a.xml").write_text(
+        f"<r><unblindedReadNodule><noduleID>N</noduleID><roi><imageSOP_UID>{uid}</imageSOP_UID>{edges}</roi></unblindedReadNodule></r>",
+        encoding="utf-8",
+    )
+    case = load_lidc_case(case_dir)
+    assert case.study.volume_hu.shape[0] == len(case.raw_datasets) == 64
+    assert case.nodule_masks[0]["centroid_zyx"][0] == 20
+
+
+def test_reference_comparison_accepts_small_nodules_with_values_near_zero() -> None:
+    mask = np.zeros((5, 6, 6), dtype=bool)
+    mask[1:4, 1:4, 1:5] = True  # 36 voxels
+    noise = np.random.default_rng(1).gamma(2.0, 20.0, mask.shape)
+    vol = np.where(mask, noise - noise[mask].mean() + 0.01, -800.0).astype(np.float32)
+    rad = extract_radiomics(vol, mask, (1.0, 1.0, 1.0))
+    features = compare_radiomics_reference(vol, mask, (1.0, 1.0, 1.0), rad)["features"]
+    for name in ("mean_hu", "median_hu", "variance_hu", "skewness"):
+        assert features[name]["rel_error_pct"] < 1.0, name

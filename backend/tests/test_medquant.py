@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import io
+import json
+import warnings
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
+import pydicom
+import pytest
 from fastapi.testclient import TestClient
+from pydicom.encaps import encapsulate
+from pydicom.uid import JPEGLosslessSV1, RLELossless
 
-from app.dicom_engine import generate_ct_phantom_series, load_dicom_blobs
+from app import dicom_engine, main
+from app.dicom_engine import _pseudo_hash, generate_ct_phantom_series, load_dicom_blobs, pseudo_uid
 from app.main import app
 from app.radiomics_engine import extract_radiomics
 
@@ -165,7 +177,7 @@ def test_coplanar_lesion_and_malformed_fhir_date() -> None:
         rad,
     )
     img_study = bundle["entry"][0]["resource"]
-    assert img_study["started"] == "1900-01-01"
+    assert "started" not in img_study  # an unknown date is left out, not invented
 
 
 def test_dicom_geometry_normal_sort_dedup_multiseries_and_gaps(tmp_path: Path) -> None:
@@ -250,3 +262,230 @@ def test_upload_zip_bomb_and_segment_validation_errors() -> None:
         client.post(f"/api/studies/{sid}/segment", json={"z": 32, "y": 58, "x": 42, "lower_hu": 200, "upper_hu": 50}).status_code
         == 422
     )
+
+
+def _edited(path: Path, edit) -> bytes:
+    """Return the DICOM file at path as bytes after applying edit(ds)."""
+    ds = pydicom.dcmread(path)
+    edit(ds)
+    buf = io.BytesIO()
+    ds.save_as(buf, enforce_file_format=True)
+    return buf.getvalue()
+
+
+def _set(**tags):
+    return lambda ds: [setattr(ds, k, v) for k, v in tags.items()]
+
+
+def _upload(name: str, data: bytes):
+    return client.post("/api/studies/upload", files=[("files", (name, data, "application/octet-stream"))])
+
+
+def _load_phantom(seed: int = 42) -> dict:
+    return client.post(f"/api/studies/phantom?seed={seed}").json()
+
+
+@pytest.fixture(scope="module")
+def ct_paths(tmp_path_factory) -> list[Path]:
+    return generate_ct_phantom_series(tmp_path_factory.mktemp("ct"), seed=1)[0]
+
+
+def test_monochrome1_does_not_change_hounsfield_units(ct_paths) -> None:
+    raw = [(p.name, p.read_bytes()) for p in ct_paths[30:33]]
+    mono1 = [(p.name, _edited(p, _set(PhotometricInterpretation="MONOCHROME1"))) for p in ct_paths[30:33]]
+    np.testing.assert_array_equal(load_dicom_blobs(mono1, "b").volume_hu, load_dicom_blobs(raw, "a").volume_hu)
+
+
+def test_free_text_descriptions_do_not_leave_the_app(ct_paths) -> None:
+    edit = _set(StudyDescription="CT JANE DOE", SeriesDescription="JANE DOE 1964")
+    study = load_dicom_blobs([("a.dcm", _edited(ct_paths[0], edit))], "desc")
+    assert "JANE" not in str(study.metadata)
+    assert {"StudyDescription", "SeriesDescription"} <= {e["keyword"] for e in study.deid_audit}
+
+
+def test_pseudonyms_depend_on_a_secret_salt(monkeypatch) -> None:
+    monkeypatch.delenv("MEDQUANT_DEID_SALT", raising=False)
+    public_default = hashlib.sha256(b"medquant-ps315-dev:MRN-1").hexdigest()[:10].upper()
+    assert _pseudo_hash("MRN-1") != public_default
+    assert pseudo_uid("1.2.3") == pseudo_uid("1.2.3")
+    unsalted = pseudo_uid("1.2.3")
+    monkeypatch.setenv("MEDQUANT_DEID_SALT", "other")
+    assert pseudo_uid("1.2.3") != unsalted
+
+
+def test_side_letters_follow_the_patient_orientation(ct_paths) -> None:
+    def geometry(edit):
+        return load_dicom_blobs([(p.name, _edited(p, edit)) for p in ct_paths[:3]], "o").metadata["geometry"]
+
+    supine = geometry(_set())["orientation"]
+    assert supine["axial"] == {"left": "R", "right": "L", "top": "A", "bottom": "P"}
+    assert supine["coronal"] == {"left": "R", "right": "L", "top": "S", "bottom": "I"}
+    assert supine["sagittal"] == {"left": "A", "right": "P", "top": "S", "bottom": "I"}
+
+    prone = geometry(_set(ImageOrientationPatient=[-1, 0, 0, 0, -1, 0]))["orientation"]
+    assert prone["axial"] == {"left": "L", "right": "R", "top": "P", "bottom": "A"}
+
+    # Row to the left, column to the front: the slice normal points to the feet
+    head_down = geometry(_set(ImageOrientationPatient=[1, 0, 0, 0, -1, 0]))["orientation"]
+    assert head_down["coronal"] == {"left": "R", "right": "L", "top": "I", "bottom": "S"}
+
+    unknown = geometry(lambda ds: ds.__delitem__("ImageOrientationPatient"))
+    assert unknown["orientation"] is None
+    assert any("ImageOrientationPatient" in w for w in unknown["warnings"])
+
+
+def test_missing_pixel_spacing_is_reported(ct_paths) -> None:
+    for edit in (lambda ds: ds.__delitem__("PixelSpacing"), _set(PixelSpacing=None)):
+        study = load_dicom_blobs([("a.dcm", _edited(ct_paths[0], edit))], "sp")
+        assert any("PixelSpacing" in w for w in study.metadata["geometry"]["warnings"])
+
+
+def _zip(*members: bytes, name: str = "a.dcm") -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf, warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # duplicate names are intended
+        for data in members:
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def test_unreadable_uploads_are_client_errors(ct_paths) -> None:
+    plain = _zip(ct_paths[0].read_bytes())
+    encrypted = bytearray(plain)
+    encrypted[6] |= 1
+    encrypted[plain.find(b"PK\x01\x02") + 8] |= 1
+    corrupt = bytearray(plain)
+    corrupt[2000] ^= 0xFF
+
+    def jpeg_lossless(ds):
+        ds.file_meta.TransferSyntaxUID = JPEGLosslessSV1
+        ds.PixelData = encapsulate([b"\xff\xd8\xff\xd9"])
+        ds["PixelData"].is_undefined_length = True
+
+    assert _upload("a.zip", bytes(encrypted)).status_code == 400
+    assert _upload("a.zip", bytes(corrupt)).status_code == 400
+    assert _upload("a.dcm", _edited(ct_paths[0], jpeg_lossless)).status_code == 400
+
+
+def test_upload_limit_counts_decoded_pixels_and_request_size(ct_paths) -> None:
+    def rle_bomb(ds):  # 4.5 MB file that decodes to 288 MB
+        n = 12000
+        segment = b"\x81\x00" * (n * n // 128)
+        header = np.array([2, 64, 64 + len(segment)] + [0] * 13, dtype="<u4").tobytes()
+        ds.Rows = ds.Columns = n
+        ds.file_meta.TransferSyntaxUID = RLELossless
+        ds.PixelData = encapsulate([header + segment + segment])
+        ds["PixelData"].is_undefined_length = True
+
+    assert _upload("bomb.dcm", _edited(ct_paths[0], rle_bomb)).status_code == 413
+    huge = client.post("/api/studies/upload", content=b"x", headers={"content-length": str(10**12)})
+    assert huge.status_code == 413
+    unknown_size = client.post("/api/studies/upload", content=iter([b"x"]))  # sent as chunks, without a length
+    assert unknown_size.status_code == 411
+
+
+def test_upload_limit_counts_one_bit_images_at_full_size(ct_paths, monkeypatch) -> None:
+    def one_bit(ds):  # 32 KB file, but each pixel needs 4 bytes once loaded
+        ds.Rows = ds.Columns = 512
+        ds.BitsAllocated = ds.BitsStored = 1
+        ds.HighBit = ds.PixelRepresentation = 0
+        ds.PixelData = b"\x00" * (512 * 512 // 8)
+
+    monkeypatch.setattr(dicom_engine, "MAX_UPLOAD_BYTES", 256 * 1024)
+    with pytest.raises(ValueError, match="exceeds"):
+        load_dicom_blobs([("a.dcm", _edited(ct_paths[0], one_bit))], "bit")
+
+
+def test_zip_members_with_the_same_name_are_all_read(ct_paths) -> None:
+    resp = _upload("a.zip", _zip(*(p.read_bytes() for p in ct_paths[:3])))
+    assert resp.json()["metadata"]["slice_count"] == 3
+
+
+def test_upload_does_not_block_the_event_loop(ct_paths, monkeypatch) -> None:
+    on_event_loop = []
+
+    def fake_load(blobs, study_id):
+        try:
+            asyncio.get_running_loop()
+            on_event_loop.append(True)
+        except RuntimeError:
+            on_event_loop.append(False)
+        raise ValueError("stop here")
+
+    monkeypatch.setattr(main, "load_dicom_blobs", fake_load)
+    _upload("a.dcm", ct_paths[0].read_bytes())
+    assert on_event_loop == [False]
+
+
+def test_visitors_do_not_share_a_phantom() -> None:
+    with ThreadPoolExecutor(4) as pool:
+        studies = list(pool.map(lambda _: _load_phantom(), range(4)))
+    assert [s["metadata"]["slice_count"] for s in studies] == [64] * 4
+    assert len({s["study_id"] for s in studies}) == 4
+
+    a, b = studies[0]["study_id"], studies[1]["study_id"]
+    first, second = studies[0]["default_seeds"]
+    for sid, seed in ((a, first), (b, second)):
+        body = {k: seed[k] for k in ("z", "y", "x", "lower_hu", "upper_hu")}
+        assert client.post(f"/api/studies/{sid}/segment", json=body).status_code == 200
+    probe = f"hu?index={first['z']}&row={first['y']}&col={first['x']}"
+    assert client.get(f"/api/studies/{a}/{probe}").json()["in_mask"] is True
+    assert client.get(f"/api/studies/{b}/{probe}").json()["in_mask"] is False
+
+
+def test_cache_evicts_the_least_recently_used_study(monkeypatch) -> None:
+    active, idle = _load_phantom(1)["study_id"], _load_phantom(2)["study_id"]
+    monkeypatch.setattr(main, "MAX_CACHED_BYTES", 2 * 64 * 128 * 128 * 4)  # room for two phantoms
+    assert client.get(f"/api/studies/{active}/slice").status_code == 200
+    _load_phantom(3)
+    assert client.get(f"/api/studies/{active}/slice").status_code == 200
+    assert client.get(f"/api/studies/{idle}/slice").status_code == 404
+
+
+def test_other_people_cannot_find_or_read_uploads(ct_paths) -> None:
+    resp = client.post(
+        "/api/studies/upload",
+        files=[("files", ("a.dcm", ct_paths[0].read_bytes(), "application/dicom"))],
+        headers={"Origin": "https://evil.example"},
+    )
+    assert "access-control-allow-origin" not in resp.headers
+    assert len(resp.json()["study_id"]) == len("dicom-") + 32
+    assert client.get("/api/studies").status_code == 404
+
+
+def test_probe_in_mip_mode_returns_the_voxel_that_is_shown() -> None:
+    study = _load_phantom()
+    lesion = study["default_seeds"][0]
+    url = f"/api/studies/{study['study_id']}/hu?index={lesion['z'] + 7}&row={lesion['y']}&col={lesion['x']}"
+    assert client.get(url).json()["hu"] < -600  # lung on the single slice
+    hit = client.get(f"{url}&mip_slab=11").json()
+    assert hit["hu"] > -100 and hit["z"] < lesion["z"] + 7
+
+
+def test_roi_cut_off_by_the_search_radius_is_flagged() -> None:
+    sid = _load_phantom()["study_id"]
+
+    def segment(**body):
+        return client.post(f"/api/studies/{sid}/segment", json=body).json()
+
+    lesion = segment(z=32, y=58, x=42, lower_hu=-250, upper_hu=250)
+    assert lesion["segmentation"]["hit_radius_cap"] is False
+    heart = segment(z=34, y=57, x=69)
+    assert heart["segmentation"]["hit_radius_cap"] is True
+    assert "lower limit" in heart["fhir_bundle"]["entry"][1]["resource"]["conclusion"]
+
+
+def test_fhir_bundle_follows_r4_rules() -> None:
+    study = _load_phantom()
+    s = study["default_seeds"][0]
+    seg = client.post(f"/api/studies/{study['study_id']}/segment", json={"z": s["z"], "y": s["y"], "x": s["x"]})
+    bundle = seg.json()["fhir_bundle"]
+    assert "total" not in bundle  # invariant bdl-1: only for searchset and history
+    for entry in bundle["entry"]:
+        res = entry["resource"]
+        assert entry["fullUrl"].endswith(f"/{res['resourceType']}/{res['id']}")  # relative references resolve
+    imaging = bundle["entry"][0]["resource"]
+    assert imaging["started"] == "2026"  # only the year is known after de-identification
+    assert '""' not in json.dumps(bundle)  # FHIR forbids empty strings
+    codes = {e["resource"]["code"]["coding"][0]["code"] for e in bundle["entry"][2:]}
+    assert "WF0Z" in codes and "IB1Z" not in codes  # IBSI: inverse difference moment, not inverse difference

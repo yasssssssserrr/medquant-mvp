@@ -17,7 +17,7 @@ import pydicom
 import SimpleITK as sitk
 from PIL import Image, ImageDraw
 
-from app.dicom_engine import VolumeStudy, load_dicom_blobs, sort_dicom_datasets
+from app.dicom_engine import VolumeStudy, load_dicom_blobs, select_primary_slices
 
 TCIA_NBIA_BASE = "https://services.cancerimagingarchive.net/nbia-api/services/v1"
 
@@ -227,7 +227,7 @@ def load_lidc_case(case_dir: Path, case_id: str | None = None) -> LidcCase:
     if not raw_datasets:
         raise ValueError(f"No valid CT DICOM slices found under {case_dir}")
 
-    raw_datasets = sort_dicom_datasets(raw_datasets)
+    raw_datasets, _ = select_primary_slices(raw_datasets)  # same slices, same order as the volume
     cid = case_id or case_dir.name
     study = load_dicom_blobs(blobs, study_id=f"lidc-{cid}")
 
@@ -388,7 +388,7 @@ def load_nsclc_case(case_dir: Path, case_id: str | None = None) -> NsclcCase:
     if not ct_datasets:
         raise ValueError(f"No CT DICOM slices found under {case_dir}")
 
-    ct_datasets = sort_dicom_datasets(ct_datasets)
+    ct_datasets, _ = select_primary_slices(ct_datasets)  # same slices, same order as the volume
     cid = case_id or case_dir.name
     study = load_dicom_blobs(ct_blobs, study_id=f"nsclc-{cid}")
 

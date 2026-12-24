@@ -8,7 +8,6 @@ from typing import Any
 import numpy as np
 import pydicom
 import SimpleITK as sitk
-from scipy import stats
 
 from app.dicom_engine import VolumeStudy
 
@@ -158,7 +157,7 @@ def _extract_reference_simpleitk(
     mask: np.ndarray,
     spacing_mm: tuple[float, float, float],
 ) -> dict[str, float]:
-    """Independent C++ ITK reference via SimpleITK LabelIntensityStatistics + LabelShapeStatistics + scipy.stats."""
+    """Independent C++ ITK reference via SimpleITK LabelIntensityStatistics + LabelShapeStatistics."""
     img = sitk.GetImageFromArray(volume_hu.astype(np.float32))
     msk = sitk.GetImageFromArray(mask.astype(np.uint8))
     sitk_spacing = (float(spacing_mm[2]), float(spacing_mm[1]), float(spacing_mm[0]))
@@ -166,20 +165,22 @@ def _extract_reference_simpleitk(
     msk.SetSpacing(sitk_spacing)
 
     intensity = sitk.LabelIntensityStatisticsImageFilter()
+    intensity.SetNumberOfBins(4096)  # ITK reads the median from a histogram
     intensity.Execute(msk, img)
 
     shape = sitk.LabelShapeStatisticsImageFilter()
     shape.ComputeFeretDiameterOn()
     shape.Execute(msk)
 
-    vals = volume_hu[mask].astype(np.float64)
+    n = int(mask.sum())
+    # ITK divides by n - 1, MedQuant by n
+    variance = float(intensity.GetVariance(1)) * (n - 1) / n
+    skewness = float(intensity.GetSkewness(1)) * (n / (n - 1)) ** 1.5 if variance > 1e-9 else 0.0
     return {
         "mean_hu": float(intensity.GetMean(1)),
         "median_hu": float(intensity.GetMedian(1)),
-        "variance_hu": float(np.var(vals)),
-        "p10_hu": float(np.percentile(vals, 10)),
-        "p90_hu": float(np.percentile(vals, 90)),
-        "skewness": float(stats.skew(vals)) if np.std(vals) > 1e-9 else 0.0,
+        "variance_hu": variance,
+        "skewness": skewness,
         "volume_mm3": float(shape.GetPhysicalSize(1)),
         "equivalent_diameter_mm": float(2.0 * shape.GetEquivalentSphericalRadius(1)),
         "max_3d_diameter_mm": float(shape.GetFeretDiameter(1)),
@@ -214,38 +215,30 @@ def compare_radiomics_reference(
         "glcm_contrast": float(medquant_radiomics["glcm_3d"]["contrast"]),
     }
 
-    comparisons: dict[str, dict[str, float]] = {}
-    mq_vec: list[float] = []
-    ref_vec: list[float] = []
-    abs_errors: list[float] = []
+    # These can be close to 0, where a tiny difference would look like a huge relative error
+    roi_std = ref["variance_hu"] ** 0.5
+    min_scale = {"mean_hu": roi_std, "median_hu": roi_std, "p10_hu": roi_std, "p90_hu": roi_std, "skewness": 1.0}
 
+    comparisons: dict[str, dict[str, float]] = {}
     for feat, ref_val in ref.items():
         if feat not in mq_flat:
             continue
         mq_val = mq_flat[feat]
         ae = abs(mq_val - ref_val)
-        re_pct = (ae / abs(ref_val) * 100.0) if abs(ref_val) > 1e-6 else (0.0 if ae < 1e-6 else 100.0)
+        scale = max(abs(ref_val), min_scale.get(feat, 0.0))
+        re_pct = (ae / scale * 100.0) if scale > 1e-6 else (0.0 if ae < 1e-6 else 100.0)
         comparisons[feat] = {
             "medquant": round(mq_val, 4),
             "reference": round(ref_val, 4),
             "abs_error": round(ae, 4),
             "rel_error_pct": round(re_pct, 2),
         }
-        mq_vec.append(mq_val)
-        ref_vec.append(ref_val)
-        abs_errors.append(ae)
-
-    mae = float(np.mean(abs_errors)) if abs_errors else 0.0
-    if len(mq_vec) >= 2 and np.std(mq_vec) > 1e-9 and np.std(ref_vec) > 1e-9:
-        corr = float(np.corrcoef(mq_vec, ref_vec)[0, 1])
-    else:
-        corr = 1.0
 
     return {
         "reference_backend": backend,
         "features_compared": len(comparisons),
-        "mae": round(mae, 4),
-        "pearson_r": round(corr, 6),
+        # Worst single feature: an average or correlation over mixed units (mm3, HU, ratios) hides small features
+        "max_rel_error_pct": max(c["rel_error_pct"] for c in comparisons.values()),
         "features": comparisons,
     }
 
@@ -267,8 +260,8 @@ def validate_fhir_r4_bundle(
         errors.append("Bundle.entry must be a non-empty list.")
         return {"valid": False, "resource_counts": {}, "errors": errors}
 
-    if bundle.get("total") is not None and bundle["total"] != len(entries):
-        errors.append(f"Bundle.total ({bundle['total']}) != len(entry) ({len(entries)}).")
+    if "total" in bundle and bundle.get("type") not in ("searchset", "history"):
+        errors.append("Bundle.total is only allowed in searchset and history bundles (bdl-1).")
 
     resource_ids: set[str] = set()
     counts: dict[str, int] = {}

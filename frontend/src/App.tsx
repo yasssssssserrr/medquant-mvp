@@ -40,11 +40,7 @@ interface RulerState {
   distMm: number | null;
 }
 
-const ORIENTATION_LABELS: Record<Plane, { top: string; bottom: string; left: string; right: string }> = {
-  axial: { top: "A", bottom: "P", left: "R", right: "L" },
-  coronal: { top: "S", bottom: "I", left: "R", right: "L" },
-  sagittal: { top: "S", bottom: "I", left: "A", right: "P" },
-};
+type Voxel = Pick<HuProbe, "z" | "y" | "x">;
 
 function HistogramChart({ bins }: { bins: HistogramBin[] }) {
   if (!bins.length) return null;
@@ -163,6 +159,9 @@ export function App() {
     setError(null);
     setProbe(null);
     setMipSlab(1);
+    // HU limits belong to the previous study's lesion
+    setLowerHu("");
+    setUpperHu("");
     const [nz, ny, nx] = data.metadata.shape;
     setRuler({ plane: "axial", sliceIndex: Math.floor(nz / 2), p1: null, p2: null, distMm: null });
     setSlices({
@@ -201,7 +200,10 @@ export function App() {
     }
   }, [initStudyState]);
 
+  const autoLoadedRef = useRef(false);
   useEffect(() => {
+    if (autoLoadedRef.current) return; // StrictMode runs effects twice in dev, which would load two studies
+    autoLoadedRef.current = true;
     void handleLoadPhantom();
   }, [handleLoadPhantom]);
 
@@ -220,8 +222,9 @@ export function App() {
     }
   };
 
-  const runSeed = async (z: number, y: number, x: number, lo?: number | null, hi?: number | null) => {
-    if (!study) return;
+  const runSeed = async (target: Voxel | Promise<Voxel>, lo?: number | null, hi?: number | null) => {
+    // One at a time: a late answer must not land on a newer lesion or study
+    if (!study || loading || segmenting) return;
     let parsedLo: number | null = lo ?? null;
     let parsedHi: number | null = hi ?? null;
     if (lo === undefined && lowerHu.trim()) {
@@ -248,6 +251,7 @@ export function App() {
     setSegmenting(true);
     setError(null);
     try {
+      const { z, y, x } = await target;
       const res = await segmentLesion(study.study_id, {
         z,
         y,
@@ -270,7 +274,7 @@ export function App() {
   const handlePresetSeed = (s: DefaultSeed) => {
     setLowerHu(String(s.lower_hu));
     setUpperHu(String(s.upper_hu));
-    void runSeed(s.z, s.y, s.x, s.lower_hu, s.upper_hu);
+    void runSeed(s, s.lower_hu, s.upper_hu);
   };
 
   const handleClearMask = async () => {
@@ -333,38 +337,28 @@ export function App() {
     }
   };
 
-  const mapPointerToVoxel = (
+  const mapPointerToPixel = (
     e: React.MouseEvent<HTMLImageElement>,
     plane: Plane,
-  ): { row: number; col: number; z: number; y: number; x: number; xPct: number; yPct: number } | null => {
+  ): { row: number; col: number; xPct: number; yPct: number } | null => {
     if (!study) return null;
     const rect = e.currentTarget.getBoundingClientRect();
     const xPct = Math.min(Math.max((e.clientX - rect.left) / rect.width, 0), 0.9999);
     const yPct = Math.min(Math.max((e.clientY - rect.top) / rect.height, 0), 0.9999);
     const [nz, ny, nx] = study.metadata.shape;
-
-    if (plane === "axial") {
-      const row = Math.floor(yPct * ny);
-      const col = Math.floor(xPct * nx);
-      return { row, col, z: slices.axial, y: row, x: col, xPct, yPct };
-    }
-    if (plane === "coronal") {
-      const row = Math.floor(yPct * nz);
-      const col = Math.floor(xPct * nx);
-      return { row, col, z: nz - 1 - row, y: slices.coronal, x: col, xPct, yPct };
-    }
-    const row = Math.floor(yPct * nz);
-    const col = Math.floor(xPct * ny);
-    return { row, col, z: nz - 1 - row, y: col, x: slices.sagittal, xPct, yPct };
+    const rows = plane === "axial" ? ny : nz;
+    const cols = plane === "sagittal" ? ny : nx;
+    return { row: Math.floor(yPct * rows), col: Math.floor(xPct * cols), xPct, yPct };
   };
 
   const handleViewportClick = (e: React.MouseEvent<HTMLImageElement>, plane: Plane) => {
     if (!study) return;
-    const pt = mapPointerToVoxel(e, plane);
+    const pt = mapPointerToPixel(e, plane);
     if (!pt) return;
 
     if (tool === "seed") {
-      void runSeed(pt.z, pt.y, pt.x);
+      // The server finds the voxel: in MIP mode the visible one can lie on another slice
+      void runSeed(probeHu(study.study_id, plane, slices[plane], pt.row, pt.col, mipSlab));
       return;
     }
 
@@ -398,13 +392,13 @@ export function App() {
 
   const handleViewportMove = (e: React.MouseEvent<HTMLImageElement>, plane: Plane) => {
     if (!study) return;
-    const pt = mapPointerToVoxel(e, plane);
+    const pt = mapPointerToPixel(e, plane);
     if (!pt) return;
     if (probeTimerRef.current) window.clearTimeout(probeTimerRef.current);
     const sid = study.study_id;
     const idx = slices[plane];
     probeTimerRef.current = window.setTimeout(() => {
-      void probeHu(sid, plane, idx, pt.row, pt.col)
+      void probeHu(sid, plane, idx, pt.row, pt.col, mipSlab)
         .then((res) => {
           if (activeStudyIdRef.current === sid) setProbe(res);
         })
@@ -450,7 +444,7 @@ export function App() {
       maskVersion,
       mipSlab,
     );
-    const orient = ORIENTATION_LABELS[plane];
+    const orient = study.metadata.geometry?.orientation?.[plane];
     const showRulerOnSlice = ruler.plane === plane && ruler.sliceIndex === idx;
 
     return (
@@ -465,10 +459,14 @@ export function App() {
           </span>
         </div>
         <div className="viewport-canvas-wrap">
-          <span className="orient-label orient-top">{orient.top}</span>
-          <span className="orient-label orient-bottom">{orient.bottom}</span>
-          <span className="orient-label orient-left">{orient.left}</span>
-          <span className="orient-label orient-right">{orient.right}</span>
+          {orient && (
+            <>
+              <span className="orient-label orient-top">{orient.top}</span>
+              <span className="orient-label orient-bottom">{orient.bottom}</span>
+              <span className="orient-label orient-left">{orient.left}</span>
+              <span className="orient-label orient-right">{orient.right}</span>
+            </>
+          )}
           <div className="viewport-img-box" style={{ "--ar": ar } as React.CSSProperties}>
             <img
               src={url}
@@ -565,7 +563,7 @@ export function App() {
               {study.metadata.spacing_mm.join("×")} mm
             </span>
           )}
-          <button className="btn btn-primary" onClick={() => void handleLoadPhantom()} disabled={loading}>
+          <button className="btn btn-primary" onClick={() => void handleLoadPhantom()} disabled={loading || segmenting}>
             <Sparkles size={14} />
             {loading ? "Loading..." : "Load 3D CT Phantom"}
           </button>
@@ -577,7 +575,7 @@ export function App() {
             style={{ display: "none" }}
             onChange={handleUpload}
           />
-          <button className="btn" onClick={() => fileInputRef.current?.click()} disabled={loading}>
+          <button className="btn" onClick={() => fileInputRef.current?.click()} disabled={loading || segmenting}>
             <Upload size={14} />
             Upload DICOM / ZIP
           </button>
@@ -902,6 +900,13 @@ export function App() {
                   </ul>
                   <div className="disclaimer">{analysis.radiomics.risk_assessment.disclaimer}</div>
                 </div>
+
+                {analysis.segmentation.hit_radius_cap && (
+                  <div className="error-banner" role="status">
+                    The region reached the search radius. The real structure may be larger, so these sizes are a lower
+                    limit.
+                  </div>
+                )}
 
                 <div className="kpi-grid">
                   <div className="kpi">

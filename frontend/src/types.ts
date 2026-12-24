@@ -20,8 +20,6 @@ export interface StudyMetadata {
   patient_id: string;
   patient_sex: string;
   modality: string;
-  study_description: string;
-  series_description: string;
   study_date: string;
   study_instance_uid: string;
   series_instance_uid: string;
@@ -33,6 +31,8 @@ export interface StudyMetadata {
   geometry?: {
     origin_mm: [number, number, number];
     slice_normal: [number, number, number];
+    // Patient side at each viewport edge; null when the DICOM files do not say
+    orientation: Record<Plane, { top: string; bottom: string; left: string; right: string }> | null;
     uniform_spacing: boolean;
     slice_spacing_std_mm: number;
     gantry_tilt_deg: number;
@@ -113,6 +113,7 @@ export interface AnalysisResult {
     lower_hu: number;
     upper_hu: number;
     voxel_count: number;
+    hit_radius_cap?: boolean; // missing in analyses saved by older versions
     centroid_zyx: [number, number, number];
     bbox_min_zyx: [number, number, number];
     bbox_max_zyx: [number, number, number];

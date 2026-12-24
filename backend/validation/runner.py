@@ -20,7 +20,7 @@ from typing import Any
 import numpy as np
 
 from app.dicom_engine import pseudo_uid
-from app.fhir_export import build_fhir_r4_bundle
+from app.fhir_export import FULL_URL_BASE, build_fhir_r4_bundle
 from app.radiomics_engine import extract_radiomics, segment_lesion_3d
 from validation.datasets import (
     download_lidc_subset,
@@ -217,8 +217,8 @@ def validate_synthea_directory(data_dir: Path, max_patients: int = 5) -> list[di
         }
         bundle = build_fhir_r4_bundle(study_meta, {"seed_zyx": [32, 58, 42]}, sample_rad)
         # Embed Synthea Patient resource into the integrated bundle
-        bundle["entry"].insert(0, {"fullUrl": f"urn:uuid:{scase.patient_id}", "resource": scase.patient_resource})
-        bundle["total"] = len(bundle["entry"])
+        patient_url = f"{FULL_URL_BASE}/Patient/{scase.patient_id}"
+        bundle["entry"].insert(0, {"fullUrl": patient_url, "resource": scase.patient_resource})
 
         fhir_check = validate_fhir_r4_bundle(bundle, expected_patient_id=scase.patient_id)
         results.append(
@@ -258,8 +258,7 @@ def write_validation_reports(report: dict[str, Any], out_dir: Path) -> tuple[Pat
                         "loc_error_mm": nod["localization_error_mm"],
                         "vol_rel_error_pct": nod["volume_error"]["rel_error_pct"],
                         "radiomics_ref": nod["radiomics_reference"]["reference_backend"],
-                        "radiomics_mae": nod["radiomics_reference"]["mae"],
-                        "radiomics_pearson_r": nod["radiomics_reference"]["pearson_r"],
+                        "radiomics_max_rel_error_pct": nod["radiomics_reference"]["max_rel_error_pct"],
                         "fhir_valid": nod["fhir_validation"]["valid"],
                     }
                 )
@@ -276,8 +275,7 @@ def write_validation_reports(report: dict[str, Any], out_dir: Path) -> tuple[Pat
                         "loc_error_mm": ann["localization_error_mm"],
                         "vol_rel_error_pct": ann["volume_error"]["rel_error_pct"],
                         "radiomics_ref": ann["radiomics_reference"]["reference_backend"],
-                        "radiomics_mae": ann["radiomics_reference"]["mae"],
-                        "radiomics_pearson_r": ann["radiomics_reference"]["pearson_r"],
+                        "radiomics_max_rel_error_pct": ann["radiomics_reference"]["max_rel_error_pct"],
                         "fhir_valid": "",
                     }
                 )
@@ -293,8 +291,7 @@ def write_validation_reports(report: dict[str, Any], out_dir: Path) -> tuple[Pat
                     "loc_error_mm": "",
                     "vol_rel_error_pct": "",
                     "radiomics_ref": item["radiomics_reference"]["reference_backend"],
-                    "radiomics_mae": item["radiomics_reference"]["mae"],
-                    "radiomics_pearson_r": item["radiomics_reference"]["pearson_r"],
+                    "radiomics_max_rel_error_pct": item["radiomics_reference"]["max_rel_error_pct"],
                     "fhir_valid": item["fhir_validation"]["valid"],
                 }
             )
@@ -310,8 +307,7 @@ def write_validation_reports(report: dict[str, Any], out_dir: Path) -> tuple[Pat
                     "loc_error_mm": "",
                     "vol_rel_error_pct": "",
                     "radiomics_ref": "",
-                    "radiomics_mae": "",
-                    "radiomics_pearson_r": "",
+                    "radiomics_max_rel_error_pct": "",
                     "fhir_valid": item["fhir_validation"]["valid"],
                 }
             )
@@ -326,8 +322,7 @@ def write_validation_reports(report: dict[str, Any], out_dir: Path) -> tuple[Pat
         "loc_error_mm",
         "vol_rel_error_pct",
         "radiomics_ref",
-        "radiomics_mae",
-        "radiomics_pearson_r",
+        "radiomics_max_rel_error_pct",
         "fhir_valid",
     ]
     with csv_path.open("w", encoding="utf-8", newline="") as f:

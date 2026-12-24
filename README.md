@@ -22,10 +22,11 @@
 ## Key Capabilities
 
 - **Calibrated Volumetric DICOM Ingestion & Synthetic 3D CT Phantom**
-  - Ingests multi-slice `.dcm` files or `.zip` DICOM archives, anatomically sorts slices via `ImagePositionPatient[2]` / `SliceLocation` / `InstanceNumber`, and converts stored pixel intensities to physical Hounsfield Units ($\text{HU} = \text{raw} \times \text{RescaleSlope} + \text{RescaleIntercept}$).
+  - Ingests multi-slice `.dcm` files or `.zip` DICOM archives, anatomically sorts slices along the slice normal (`ImageOrientationPatient` × `ImagePositionPatient`, then `SliceLocation` / `InstanceNumber`), and converts stored pixel intensities to physical Hounsfield Units ($\text{HU} = \text{raw} \times \text{RescaleSlope} + \text{RescaleIntercept}$).
   - Includes a built-in **64-slice 3D thoracic CT DICOM generator** (`2.0 × 1.2 × 1.2 mm` voxel spacing) containing calibrated anatomical compartments (lung parenchyma, mediastinum, cortical spine/ribs, subcutaneous fat) and two contrasting ground-truth pulmonary lesions: a heterogeneous spiculated right-lung nodule and a smooth calcified left-lung granuloma.
 - **HIPAA Safe Harbor / DICOM PS3.15 De-Identification**
-  - Automatically pseudonymizes `PatientID` (salted SHA-256) and `PatientName`, strips direct PHI attributes (`PatientBirthDate`, `InstitutionName`, `ReferringPhysicianName`, `AccessionNumber`, etc.), generalizes `StudyDate`, and deterministically remaps `StudyInstanceUID` / `SeriesInstanceUID` / `SOPInstanceUID` while recording a tag-level audit trail.
+  - Automatically pseudonymizes `PatientID` (salted SHA-256) and `PatientName`, strips direct PHI attributes (`PatientBirthDate`, `InstitutionName`, `ReferringPhysicianName`, `AccessionNumber`, free-text descriptions, etc.), generalizes `StudyDate` to the year, and remaps `StudyInstanceUID` / `SeriesInstanceUID` / `SOPInstanceUID` while recording a tag-level audit trail.
+  - Set the environment variable `MEDQUANT_DEID_SALT` to a secret value to keep pseudonyms stable across restarts. Without it, a random salt is used per process.
 - **Interactive 3-Plane MPR Radiology Workstation**
   - Synchronized **Axial, Coronal, and Sagittal** viewports with physical aspect-ratio correction, crosshairs, scroll-wheel slice scrubbing, clinical CT Window/Level presets (*Lung, Soft Tissue, Bone, Mediastinum*), live cursor Hounsfield Unit readout, and a calibrated 2-point physical distance ruler (`mm`).
 - **3D Seeded Segmentation & IBSI-Aligned Radiomics**
@@ -81,7 +82,8 @@ medquant-mvp/
 │   ├── tests/
 │   │   └── test_medquant.py     # De-ID, analytical sphere ground-truth, API & FHIR R4 integration tests
 │   ├── pyproject.toml
-│   └── requirements.txt
+│   ├── requirements.txt         # Runtime only (used by the Docker image)
+│   └── requirements-dev.txt     # Runtime + tests + dataset validation
 └── frontend/
     ├── src/
     │   ├── App.tsx              # MPR workstation, Window/Level, ruler, radiomics, FHIR & audit UI
@@ -133,7 +135,7 @@ Open **`http://127.0.0.1:5173`** in your browser. The app automatically generate
 | `POST` | `/api/studies/phantom?seed=42` | Generate, de-identify, and load a 64-slice 3D thoracic CT DICOM study |
 | `POST` | `/api/studies/upload` | Upload `.dcm` slices or a `.zip` DICOM archive |
 | `GET` | `/api/studies/{study_id}/slice` | Render MPR slice PNG (`plane`, `index`, `window_width`, `window_level`, `show_mask`) |
-| `GET` | `/api/studies/{study_id}/hu` | Calibrated Hounsfield Unit & 3D `(z, y, x)` probe for a viewport pixel |
+| `GET` | `/api/studies/{study_id}/hu` | Calibrated Hounsfield Unit & 3D `(z, y, x)` probe for a viewport pixel (`mip_slab` > 1: brightest voxel of the slab) |
 | `POST` | `/api/studies/{study_id}/segment` | Run 3D seeded region growing, extract IBSI radiomics, and generate FHIR R4 Bundle |
 | `GET` | `/api/studies/{study_id}/fhir` | Retrieve the latest HL7 FHIR R4 JSON Bundle (`application/fhir+json`) |
 | `DELETE` | `/api/studies/{study_id}/mask` | Clear the active 3D segmentation mask overlay |
@@ -146,6 +148,7 @@ Run the automated backend scientific & integration test suite:
 
 ```bash
 cd backend
+pip install -r requirements-dev.txt
 pytest -v
 ```
 

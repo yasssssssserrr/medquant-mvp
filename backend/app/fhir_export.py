@@ -6,6 +6,9 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+# Relative references such as "Patient/x" only resolve in a Bundle when fullUrl is "<base>/<type>/<id>"
+FULL_URL_BASE = "https://medquant.example/fhir"
+
 
 def build_fhir_r4_bundle(
     study_meta: dict[str, Any],
@@ -24,7 +27,8 @@ def build_fhir_r4_bundle(
     risk = radiomics["risk_assessment"]
 
     raw_date = str(study_meta.get("study_date", ""))[:4]
-    study_year = raw_date if raw_date.isdigit() and len(raw_date) == 4 else "1900"
+    # De-identification keeps only the year; an unknown date is left out
+    started = {"started": raw_date} if raw_date.isdigit() and len(raw_date) == 4 else {}
 
     imaging_study = {
         "resourceType": "ImagingStudy",
@@ -37,7 +41,7 @@ def build_fhir_r4_bundle(
             }
         ],
         "subject": {"reference": patient_ref, "display": study_meta["patient_id"]},
-        "started": f"{study_year}-01-01",
+        **started,
         "numberOfSeries": 1,
         "numberOfInstances": study_meta.get("slice_count", 0),
         "description": study_meta.get("study_description", "Quantitative CT Study"),
@@ -49,7 +53,7 @@ def build_fhir_r4_bundle(
                     "system": "http://dicom.nema.org/resources/ontology/DCM",
                     "code": study_meta.get("modality", "CT"),
                 },
-                "description": study_meta.get("series_description", ""),
+                "description": study_meta.get("series_description", "CT series"),
                 "numberOfInstances": study_meta.get("slice_count", 0),
             }
         ],
@@ -113,7 +117,7 @@ def build_fhir_r4_bundle(
         (
             "glcm-homogeneity-ibsi",
             "https://ibsi.readthedocs.io/en/latest/",
-            "IB1Z",
+            "WF0Z",
             "IBSI 3D GLCM Homogeneity (IDM)",
             gl["homogeneity"],
             "1",
@@ -190,15 +194,15 @@ def build_fhir_r4_bundle(
             f"3D ROI segmented at seed ZYX={seg_info['seed_zyx']} ({sh['voxel_count']} voxels, "
             f"volume {sh['volume_ml']} mL, RECIST axial {sh['recist_axial_diameter_mm']} mm, "
             f"mean {fo['mean_hu']} HU, sphericity {sh['sphericity']}). "
-            f"Research stratification: {risk['category']} ({risk['lung_rads_analog']}, score {risk['score_0_to_100']}/100). "
+            + ("ROI reached the search radius, so its size is a lower limit. " if seg_info.get("hit_radius_cap") else "")
+            + f"Research stratification: {risk['category']} ({risk['lung_rads_analog']}, score {risk['score_0_to_100']}/100). "
             f"{risk['disclaimer']}"
         ),
     }
 
     entries = [
-        {"fullUrl": f"urn:uuid:{imaging_study_id}", "resource": imaging_study},
-        {"fullUrl": f"urn:uuid:{report_id}", "resource": diagnostic_report},
-        *[{"fullUrl": f"urn:uuid:{obs['id']}", "resource": obs} for obs in observations],
+        {"fullUrl": f"{FULL_URL_BASE}/{res['resourceType']}/{res['id']}", "resource": res}
+        for res in (imaging_study, diagnostic_report, *observations)
     ]
 
     return {
@@ -207,6 +211,5 @@ def build_fhir_r4_bundle(
         "type": "collection",
         "timestamp": now_iso,
         "meta": {"profile": ["http://hl7.org/fhir/StructureDefinition/Bundle"]},
-        "total": len(entries),
         "entry": entries,
     }
