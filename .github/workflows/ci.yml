@@ -1,0 +1,48 @@
+name: CI
+
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements-dev.txt -c constraints.txt
+      - run: pytest
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run build
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t medquant .
+      # The image has no test tools, so this catches a package missing from requirements.txt.
+      - name: Start the container and load the demo scan
+        run: |
+          docker run -d --name medquant -p 8000:8000 medquant
+          curl -fsS --retry 15 --retry-delay 2 --retry-all-errors http://localhost:8000/api/health
+          curl -fsS -o /dev/null -X POST "http://localhost:8000/api/studies/phantom?seed=42"
+          curl -fsS http://localhost:8000/ | grep -q '<div id="root">'
+      - if: failure()
+        run: docker logs medquant

@@ -83,7 +83,8 @@ medquant-mvp/
 │   │   └── test_medquant.py     # De-ID, analytical sphere ground-truth, API & FHIR R4 integration tests
 │   ├── pyproject.toml
 │   ├── requirements.txt         # Runtime only (used by the Docker image)
-│   └── requirements-dev.txt     # Runtime + tests + dataset validation
+│   ├── requirements-dev.txt     # Runtime + tests + dataset validation
+│   └── constraints.txt          # Exact versions for Docker and CI (Python 3.13)
 └── frontend/
     ├── src/
     │   ├── App.tsx              # MPR workstation, Window/Level, ruler, radiomics, FHIR & audit UI
@@ -151,6 +152,8 @@ cd backend
 pip install -r requirements-dev.txt
 pytest -v
 ```
+
+On Python 3.13, add `-c constraints.txt` to install the exact versions that Docker and GitHub Actions use. Every push runs these tests, the frontend build and a Docker build ([`ci.yml`](.github/workflows/ci.yml)).
 
 Tests verify:
 1. **DICOM PS3.15 De-Identification:** Confirms all mock PHI (`PatientName`, `PatientID`, `PatientBirthDate`, `ReferringPhysicianName`) is redacted/pseudonymized and logged.
